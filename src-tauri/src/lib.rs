@@ -1,6 +1,9 @@
 // Monk AI for your computer (Plan 7a): runs a bigger model with llama.cpp and lets the paired phone use it
 // over the local network, end-to-end encrypted with a key shared by QR code.
+mod cipher;
 mod crypto;
+mod gguf;
+mod phone;
 mod extra;
 mod hf;
 mod keys;
@@ -316,7 +319,7 @@ pub(crate) async fn swap_key(shared: &Shared, k: crypto::Key) -> Result<(), Stri
 }
 
 // Plan 7b: the chat window. Chats made here are records too, so they sync to the phone.
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
@@ -805,6 +808,7 @@ pub fn run() {
                     let _ = st.push(&recs);
                 }
             }
+            app.manage(phone::Phone::new(&shared.data_dir, phone::secret_key(&shared.vault, &shared.data_dir)));
             tray(app, &shared)?;
             app.manage(shared.clone());
             // Started with the computer: stay in the tray until opened.
@@ -845,7 +849,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
+        .invoke_handler(tauri::generate_handler![phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
         .build(tauri::generate_context!())
         .expect("error while building Monk AI")
         // Closing the window stops llama-server too, so it never keeps the memory and port after Monk AI quits.

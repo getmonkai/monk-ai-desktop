@@ -30,8 +30,17 @@ rand = "0.8"
 base64 = "0.22"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 local-ip-address = "0.6"
-rusqlite = { version = "0.32", features = ["bundled"] }
+# SQLCipher, as on the phone. Its crypto is src/cipher.rs, so nothing here needs OpenSSL.
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher"] }
 sha2 = "0.10"
+sha1 = "0.10"
+aes = "0.8"
+cbc = "0.1"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
+tar = "0.4"
+bzip2 = "0.5"
 tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 pdf-extract = "0.12.1"
@@ -46,3 +55,7 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# SQLCipher makes thousands of hashes to open a file: too slow unoptimized, even while developing.
+[profile.dev.package."*"]
+opt-level = 2

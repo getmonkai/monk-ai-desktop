@@ -1,0 +1,7 @@
+# SQLCipher uses the crypto in src/cipher.rs instead of OpenSSL.
+[env]
+LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_CUSTOM=monk_cipher_setup"
+
+# The processor's own AES on ARM; without this the aes crate does it in software there.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "aes_armv8"]

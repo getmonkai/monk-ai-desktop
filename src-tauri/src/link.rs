@@ -20,7 +20,7 @@ pub fn port() -> u16 {
 const MAX_AGE_MS: i64 = 120_000;
 
 // What the owner calls this computer, shown on the phone's Monk+ page. Windows sets COMPUTERNAME; a Mac has `hostname`.
-fn computer_name() -> &'static str {
+pub fn computer_name() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
         std::env::var("COMPUTERNAME")
