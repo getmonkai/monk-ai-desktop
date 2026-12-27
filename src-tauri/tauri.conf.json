@@ -11,14 +11,23 @@
     "windows": [
       {
         "title": "Monk AI",
-        "width": 1180,
-        "minWidth": 820,
+        "width": 460,
+        "minWidth": 380,
+        "maxWidth": 900,
+        "maximizable": false,
         "minHeight": 560,
-        "height": 780
+        "height": 860
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["monkai"]
+      }
     }
   },
   "bundle": {

@@ -225,7 +225,7 @@ pub fn phone_boot(p: P) -> Res<Value> {
     let disks = sysinfo::Disks::new_with_refreshed_list();
     // The drive the data folder is on: the longest mount point it starts with.
     let free = disks.iter().filter(|d| p.data.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len()).map(|d| d.available_space());
-    Ok(json!({ "files": files, "memory": sys.total_memory(), "free": free, "name": link::computer_name(), "os": std::env::consts::OS }))
+    Ok(json!({ "files": files, "memory": sys.total_memory(), "free": free, "name": link::computer_name(), "os": std::env::consts::OS, "version": env!("CARGO_PKG_VERSION") }))
 }
 
 #[derive(Deserialize)]
@@ -275,6 +275,30 @@ fn file_op(p: &Phone, op: FileOp) -> Res<()> {
 #[tauri::command(async)]
 pub fn fs_op(p: P, op: FileOp) -> Res<()> {
     file_op(&p, op)
+}
+
+// What is in a folder now, after something here (not the window) changed it.
+#[tauri::command(async)]
+pub fn fs_list(p: P, path: String) -> Res<Vec<Value>> {
+    let mut out = vec![];
+    walk(&p.path(&path)?, path.trim_end_matches('/'), &mut out);
+    Ok(out)
+}
+
+// A PDF's text, as the phone's own reader gives it.
+#[tauri::command(async)]
+pub fn pdf_read(p: P, path: String) -> Res<Value> {
+    let bytes = std::fs::read(p.path(&path)?).map_err(text)?;
+    let doc = lopdf::Document::load_mem(&bytes);
+    let locked = doc.as_ref().is_ok_and(|d| d.is_encrypted()) || matches!(doc, Err(lopdf::Error::InvalidPassword));
+    let words = if locked { String::new() } else { crate::attach::pdf_text(&bytes).unwrap_or_default() };
+    Ok(json!({ "pages": doc.map(|d| d.get_pages().len()).unwrap_or(0), "text": words, "locked": locked }))
+}
+
+#[tauri::command]
+pub fn notify(app: tauri::AppHandle, title: String, body: String) -> Res<()> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification().builder().title(title).body(body).show().map_err(text)
 }
 
 #[tauri::command(async)]
@@ -442,12 +466,12 @@ pub fn unpack(p: P, path: String, to: String) -> Res<()> {
 pub async fn llm_start(shared: S<'_>, p: P<'_>, path: String, name: String, context: u32) -> Res<Value> {
     let file = p.path(&path)?;
     let mut st = shared.state.lock().await;
-    let same = st.server.as_ref().is_some_and(|s| s.context == context) && st.model_name.as_deref() == Some(&name);
-    if !same {
+    let context = context.clamp(512, 131_072);
+    if !st.server.as_ref().is_some_and(|s| s.context == context && s.model == file) {
         st.server = None;
         st.model_name = None;
         st.loading = true;
-        let r = llama::start(&llama::binary_in(&shared.resource_dir), &file, context.clamp(512, 131_072)).await;
+        let r = llama::start(&llama::binary_in(&shared.resource_dir), &file, context).await;
         st.loading = false;
         st.server = Some(r?);
         st.model_name = Some(name);
@@ -457,10 +481,11 @@ pub async fn llm_start(shared: S<'_>, p: P<'_>, path: String, name: String, cont
 }
 
 #[tauri::command]
-pub async fn llm_stop(shared: S<'_>, name: String) -> Res<()> {
+pub async fn llm_stop(shared: S<'_>, p: P<'_>, path: String) -> Res<()> {
+    let file = p.path(&path)?;
     let mut st = shared.state.lock().await;
     // A newer model may have taken its place already.
-    if st.model_name.as_deref() == Some(&name) {
+    if st.server.as_ref().is_some_and(|s| s.model == file) {
         st.server = None;
         st.model_name = None;
     }
@@ -482,6 +507,36 @@ pub async fn llm_chat(shared: S<'_>, p: P<'_>, id: u32, body: Value, on: Channel
     }
     p.job_done(id);
     Ok(())
+}
+
+// What 0.12.1 and older kept outside the synced data, for the first start of the phone's screens: the speech models and
+// imported models get a second name (a hard link, no copy) where the new screens look, and the search key is handed over.
+// The old files stay as they are, so going back to the old version still works.
+#[tauri::command(async)]
+pub fn old_things(shared: S, p: P) -> Res<Value> {
+    let models = p.path("/doc/models")?;
+    std::fs::create_dir_all(&models).map_err(text)?;
+    for (old, size) in [("speech", "base"), ("speech-tiny", "tiny"), ("speech-small", "small")] {
+        if !crate::voice::ready(&shared.data_dir, old) {
+            continue;
+        }
+        let to = models.join(format!("speech-{size}"));
+        std::fs::create_dir_all(&to).map_err(text)?;
+        for f in crate::voice::files(old) {
+            let _ = std::fs::hard_link(crate::voice::dir(&shared.data_dir, old).join(f.name), to.join(f.name));
+        }
+    }
+    let mut imports = vec![];
+    for (i, m) in crate::imported::load(&shared.data_dir).into_iter().enumerate() {
+        let file = format!("imported-{}{i}.gguf", crate::now_ms());
+        // shortcut: a model on another drive cannot be linked and would need a full copy; it is imported again by hand.
+        if std::fs::hard_link(&m.path, models.join(&file)).is_ok() {
+            let bytes = std::fs::metadata(models.join(&file)).map(|x| x.len()).unwrap_or(0);
+            imports.push(json!({ "file": file, "name": m.name, "path": m.path, "bytes": bytes }));
+        }
+    }
+    let web = crate::web_conf(&shared).map(|(id, key)| json!({ "id": id, "key": key }));
+    Ok(json!({ "imports": imports, "web": web }))
 }
 
 // What the paired phone asks this computer over the network, asked by the window here: sync and computer tasks.

@@ -445,7 +445,7 @@ async fn complete(port: u16, api_key: &str, body: Value) -> String {
 }
 
 // Web search settings: the service's id in web.json next to the data, the key in the system's secure store (never synced).
-fn web_conf(shared: &Shared) -> Option<(String, String)> {
+pub(crate) fn web_conf(shared: &Shared) -> Option<(String, String)> {
     let id = std::fs::read_to_string(shared.data_dir.join("web.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())?["provider"].as_str()?.to_string();
     let key = String::from_utf8(keys::Vault::get(&shared.vault, "web-search").ok()??).ok()?;
     Some((id, key))
@@ -769,7 +769,14 @@ fn set_vault(shared: tauri::State<'_, Arc<Shared>>, path: Option<String>) -> Res
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut app = tauri::Builder::default();
+    // A test copy may run beside the installed app.
+    if std::env::var("MONK_DATA_DIR").is_err() {
+        // First, so a second start only brings the open window forward. That is also how Windows and Linux hand over a
+        // monkai:// address (a service's sign-in coming back from the browser).
+        app = app.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)));
+    }
+    app.plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--tray"])))
@@ -806,6 +813,21 @@ pub fn run() {
                 let recs: Vec<store::Record> = starters.iter().map(|(id, name, face)| store::Record { table: "assistants".into(), id: (*id).into(), updated_at: 1, deleted: 0, data: json!({ "name": name, "face": face, "instructions": format!("You are {name}. Keep answers short.") }) }).collect();
                 if let Ok(mut st) = shared.store.lock() {
                     let _ = st.push(&recs);
+                }
+            }
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let handle = app.handle().clone();
+                app.deep_link().on_open_url(move |e| {
+                    for u in e.urls() {
+                        let _ = handle.emit("signed-in", u.as_str());
+                    }
+                    show_window(&handle);
+                });
+                // A test copy must not take the address over from the installed app.
+                #[cfg(any(windows, target_os = "linux"))]
+                if std::env::var("MONK_DATA_DIR").is_err() {
+                    let _ = app.deep_link().register_all();
                 }
             }
             app.manage(phone::Phone::new(&shared.data_dir, phone::secret_key(&shared.vault, &shared.data_dir)));
@@ -849,7 +871,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
+        .invoke_handler(tauri::generate_handler![phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_list, phone::pdf_read, phone::notify, phone::old_things, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
         .build(tauri::generate_context!())
         .expect("error while building Monk AI")
         // Closing the window stops llama-server too, so it never keeps the memory and port after Monk AI quits.

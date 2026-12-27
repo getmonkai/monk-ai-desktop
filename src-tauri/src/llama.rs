@@ -20,6 +20,7 @@ pub struct Server {
     // True when the model was started with its image projector, so it can read photos.
     pub can_see: bool,
     pub context: u32,
+    pub model: std::path::PathBuf,
 }
 
 impl Drop for Server {
@@ -64,7 +65,7 @@ pub async fn start(binary: &Path, model: &Path, context: u32) -> Result<Server, 
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     let child = cmd.spawn().map_err(|e| format!("llama-server could not start: {e}"))?;
-    let mut server = Server { child, port, api_key, can_see, context };
+    let mut server = Server { child, port, api_key, can_see, context, model: model.to_path_buf() };
     let health = format!("http://127.0.0.1:{port}/health");
     let started = Instant::now();
     let client = reqwest::Client::new();
