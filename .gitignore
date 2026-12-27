@@ -27,3 +27,5 @@ src-tauri/target/
 src-tauri/gen/
 node_modules/
 src-tauri/sherpa/
+# The built screens keep the icon font under this name: without it the app has no icons.
+!/src/assets/_Monk-native/node_modules/

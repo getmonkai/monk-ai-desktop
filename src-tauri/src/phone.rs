@@ -358,11 +358,15 @@ pub fn secret_get(p: P, name: String) -> Res<Option<String>> {
     p.secrets(false, |s| s.get(&name).cloned())
 }
 #[tauri::command(async)]
-pub fn secret_set(p: P, name: String, value: Option<String>) -> Res<()> {
-    p.secrets(true, |s| match value {
-        Some(v) => drop(s.insert(name, v)),
+pub fn secret_set(shared: S, p: P, name: String, value: Option<String>) -> Res<()> {
+    p.secrets(true, |s| match &value {
+        Some(v) => drop(s.insert(name.clone(), v.clone())),
         None => drop(s.remove(&name)),
-    })
+    })?;
+    if let Some(v) = value {
+        key_moved(&shared.vault, &shared.data_dir, &name, &v);
+    }
+    Ok(())
 }
 
 // ---------- network ----------
@@ -511,7 +515,8 @@ pub async fn llm_chat(shared: S<'_>, p: P<'_>, id: u32, body: Value, on: Channel
 
 // What 0.12.1 and older kept outside the synced data, for the first start of the phone's screens: the speech models and
 // imported models get a second name (a hard link, no copy) where the new screens look, and the search key is handed over.
-// The old files stay as they are, so going back to the old version still works.
+// The old files stay, so going back to the old version still works, except the search key, which leaves the old store once
+// it is saved in the new one.
 #[tauri::command(async)]
 pub fn old_things(shared: S, p: P) -> Res<Value> {
     let models = p.path("/doc/models")?;
@@ -535,18 +540,77 @@ pub fn old_things(shared: S, p: P) -> Res<Value> {
             imports.push(json!({ "file": file, "name": m.name, "path": m.path, "bytes": bytes }));
         }
     }
-    let web = crate::web_conf(&shared).map(|(id, key)| json!({ "id": id, "key": key }));
+    // The key may already be moved (an earlier try that failed further on): then it is read from where it went.
+    let web = match crate::web_id(&shared.data_dir) {
+        Some(id) => {
+            let key = match crate::old_key(&shared.vault) {
+                Some(k) => Some(k),
+                None => p.secrets(false, |s| s.get(&format!("monk.web.key.{id}")).cloned())?,
+            };
+            key.map(|key| json!({ "id": id, "key": key }))
+        }
+        None => None,
+    };
     Ok(json!({ "imports": imports, "web": web }))
+}
+
+// The old search key leaves the system's store only once that same key is saved in the new place.
+fn key_moved(v: &dyn keys::Vault, dir: &Path, name: &str, value: &str) {
+    if crate::web_id(dir).is_some_and(|id| name == format!("monk.web.key.{id}")) && crate::old_key(v).as_deref() == Some(value) {
+        v.set("web-search", b"");
+    }
+}
+
+// What 0.12.1 wrote about chats outside the synced copy: attached files, usage, and recordings a crash left behind.
+pub(crate) fn forget_chat_files(dir: &Path) -> Res<()> {
+    let attachments = gone(std::fs::remove_dir_all(dir.join("attachments")));
+    let usage = gone(std::fs::remove_file(dir.join("usage.jsonl")));
+    let mut clips = Ok(());
+    for e in std::fs::read_dir(dir.join("voice")).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == "wav") {
+            clips = clips.and(gone(std::fs::remove_file(e.path())));
+        }
+    }
+    attachments.and(usage).and(clips)
+}
+
+// "Delete everything" on this computer also takes what only 0.12.1 used. Models and the pairing stay.
+fn forget_old(v: &dyn keys::Vault, dir: &Path) -> Res<()> {
+    let files = forget_chat_files(dir);
+    // web.json stays when the key could not be cleared, so the next try knows there is one.
+    let cleared = crate::old_key(v).map_or_else(|| v.get("web-search").is_ok(), |_| v.set("web-search", b""));
+    let web = if cleared { gone(std::fs::remove_file(dir.join("web.json"))) } else if dir.join("web.json").exists() { Err("The old search key could not be deleted.".into()) } else { Ok(()) };
+    files.and(web)
+}
+
+// What the 0.12.1 window kept in localStorage.
+const FORGET_OLD_WINDOW: &str = "['lastModel','tuning','think','web','pins','speech','voice','readAloud','memo','memoSent','news'].forEach((k)=>localStorage.removeItem('monk.'+k))";
+
+fn ask_here(store: &Mutex<crate::store::Store>, v: &dyn keys::Vault, dir: &Path, op: &str, body: Value) -> Res<Vec<Value>> {
+    match op {
+        "sync.push" | "sync.pull" => Ok(link::sync_lines(store, op, &body)),
+        "sync.wipe" => {
+            let old = forget_old(v, dir);
+            let lines = link::sync_lines(store, op, &body);
+            // An error line tells the window that not everything is gone.
+            Ok(match old {
+                Ok(()) => lines,
+                Err(e) => vec![json!({ "error": e })],
+            })
+        }
+        "task" => Ok(vec![tasks::dispatch(&body, dir)]),
+        _ => Err("unknown".into()),
+    }
 }
 
 // What the paired phone asks this computer over the network, asked by the window here: sync and computer tasks.
 #[tauri::command(async)]
-pub fn local_ask(shared: S, op: String, body: Value) -> Res<Vec<Value>> {
-    match op.as_str() {
-        "sync.push" | "sync.pull" | "sync.wipe" => Ok(link::sync_lines(&shared.store, &op, &body)),
-        "task" => Ok(vec![tasks::dispatch(&body, &shared.data_dir)]),
-        _ => Err("unknown".into()),
+pub fn local_ask(window: tauri::WebviewWindow, shared: S, op: String, body: Value) -> Res<Vec<Value>> {
+    // The next start runs the upgrade again, which must not bring the old window's choices back.
+    if op == "sync.wipe" {
+        let _ = window.eval(FORGET_OLD_WINDOW);
     }
+    ask_here(&shared.store, &shared.vault, &shared.data_dir, &op, body)
 }
 
 // ---------- voice ----------
@@ -673,5 +737,57 @@ mod tests {
         let wrong = Phone::new(&p.data, [4u8; 32]);
         assert!(wrong.secrets(true, |s| s.insert("x".into(), "y".into())).is_err());
         assert!(again.secrets(false, |s| s.contains_key("token")).unwrap());
+    }
+
+    #[derive(Default)]
+    struct Mem(Mutex<BTreeMap<String, Vec<u8>>>);
+    impl keys::Vault for Mem {
+        fn get(&self, n: &str) -> Result<Option<Vec<u8>>, ()> {
+            Ok(self.0.lock().unwrap().get(n).cloned())
+        }
+        fn set(&self, n: &str, v: &[u8]) -> bool {
+            self.0.lock().unwrap().insert(n.into(), v.to_vec());
+            true
+        }
+    }
+
+    // A data folder as 0.12.1 left it, with a search key in the system's store.
+    fn old_data() -> (Phone, Mem) {
+        let (p, v) = (phone(), Mem::default());
+        for d in ["attachments", "voice/speech", "models"] {
+            std::fs::create_dir_all(p.data.join(d)).unwrap();
+        }
+        for f in ["web.json", "attachments/m1.json", "usage.jsonl", "voice/heard-0.wav", "voice/speech/model.onnx", "models/a.gguf", "pairing.key", "imported.json"] {
+            std::fs::write(p.data.join(f), r#"{"provider":"exa"}"#).unwrap();
+        }
+        keys::Vault::set(&v, "web-search", b"test-key");
+        keys::Vault::set(&v, "pairing", &[1u8; 32]);
+        (p, v)
+    }
+
+    #[test]
+    fn delete_everything_takes_what_the_old_app_left() {
+        let (p, v) = old_data();
+        let store = Mutex::new(crate::store::Store::open(Path::new(":memory:"), [5u8; 32]).unwrap());
+        let out = ask_here(&store, &v, &p.data, "sync.wipe", json!({})).unwrap();
+        assert!(out[0]["storeId"].is_string(), "{out:?}");
+        for f in ["web.json", "attachments", "usage.jsonl", "voice/heard-0.wav"] {
+            assert!(!p.data.join(f).exists(), "{f}");
+        }
+        assert_eq!(crate::old_key(&v), None);
+        for f in ["voice/speech/model.onnx", "models/a.gguf", "pairing.key", "imported.json"] {
+            assert!(p.data.join(f).exists(), "{f}");
+        }
+        assert!(keys::Vault::get(&v, "pairing").unwrap().is_some());
+    }
+
+    #[test]
+    fn the_old_key_goes_only_once_it_has_moved() {
+        let (p, v) = old_data();
+        key_moved(&v, &p.data, "monk.web.key.exa", "another-key");
+        key_moved(&v, &p.data, "monk.web.key.tavily", "test-key");
+        assert_eq!(crate::old_key(&v).as_deref(), Some("test-key"));
+        key_moved(&v, &p.data, "monk.web.key.exa", "test-key");
+        assert_eq!(crate::old_key(&v), None);
     }
 }

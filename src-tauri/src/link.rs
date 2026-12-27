@@ -119,7 +119,17 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
         Some(op @ ("sync.push" | "sync.pull" | "sync.wipe")) => {
             let (op, body, shared) = (op.to_string(), req["body"].clone(), shared.clone());
             tokio::spawn(async move {
-                let out = tokio::task::spawn_blocking(move || sync_lines(&shared.store, &op, &body)).await.unwrap_or_default();
+                let out = tokio::task::spawn_blocking(move || {
+                    // The phone's "Delete everything" takes the files of those chats too, never this computer's own keys.
+                    let files = if op == "sync.wipe" { crate::phone::forget_chat_files(&shared.data_dir) } else { Ok(()) };
+                    let lines = sync_lines(&shared.store, &op, &body);
+                    match files {
+                        Ok(()) => lines,
+                        Err(e) => vec![json!({ "error": e })],
+                    }
+                })
+                .await
+                .unwrap_or_default();
                 for l in out {
                     if tx.send(l).await.is_err() {
                         break;

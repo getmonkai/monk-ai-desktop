@@ -446,9 +446,19 @@ async fn complete(port: u16, api_key: &str, body: Value) -> String {
 
 // Web search settings: the service's id in web.json next to the data, the key in the system's secure store (never synced).
 pub(crate) fn web_conf(shared: &Shared) -> Option<(String, String)> {
-    let id = std::fs::read_to_string(shared.data_dir.join("web.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())?["provider"].as_str()?.to_string();
-    let key = String::from_utf8(keys::Vault::get(&shared.vault, "web-search").ok()??).ok()?;
+    let id = web_id(&shared.data_dir)?;
+    let key = old_key(&shared.vault)?;
     Some((id, key))
+}
+
+pub(crate) fn web_id(dir: &std::path::Path) -> Option<String> {
+    let t = std::fs::read_to_string(dir.join("web.json")).ok()?;
+    Some(serde_json::from_str::<Value>(&t).ok()?["provider"].as_str()?.to_string())
+}
+
+// A cleared key is kept as an empty value.
+pub(crate) fn old_key(v: &dyn keys::Vault) -> Option<String> {
+    String::from_utf8(v.get("web-search").ok()??).ok().filter(|k| !k.is_empty())
 }
 
 // A PDF's text, read here: the window sends the file's bytes as the raw body.
