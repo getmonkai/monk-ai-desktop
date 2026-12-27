@@ -12,6 +12,7 @@ mod llama;
 mod store;
 mod imported;
 mod catalog;
+mod mirror;
 mod chat;
 mod tasks;
 mod web;
@@ -50,6 +51,8 @@ pub struct Shared {
     pub relay_kick: tokio::sync::Notify,
     data_dir: PathBuf,
     resource_dir: PathBuf,
+    // For the link: the phone's own data goes into the window's sealed store (mirror.rs). Empty in tests.
+    pub app: std::sync::OnceLock<tauri::AppHandle>,
 }
 
 // Bigger models than the phone can hold, pinned to exact files (same sources as the phone catalog).
@@ -100,6 +103,7 @@ async fn status(shared: tauri::State<'_, Arc<Shared>>) -> Result<Value, String> 
         "linkError": *shared.link_error.lock().await,
         "keyFile": shared.key_source == keys::KeySource::File,
         "plus": shared.data_dir.join(PLUS_FILE).exists(),
+        "phoneSeen": mirror::seen_at(&shared.data_dir),
         "imported": imported::load(&shared.data_dir).iter().map(|i| json!({ "name": i.name, "path": i.path, "exists": std::path::Path::new(&i.path).exists(), "about": i.about })).collect::<Vec<_>>(),
         "models": models,
     }))
@@ -298,12 +302,12 @@ async fn speak(shared: tauri::State<'_, Arc<Shared>>, text: String, sid: Option<
 }
 
 #[tauri::command]
-async fn new_pairing(shared: tauri::State<'_, Arc<Shared>>) -> Result<(), String> {
+async fn new_pairing(shared: tauri::State<'_, Arc<Shared>>, phone: tauri::State<'_, phone::Phone>) -> Result<(), String> {
     // A new pairing key; the synced copy stays (it is sealed with the storage key).
     let k = keys::new_key();
     keys::save(&shared.vault, "pairing", &shared.data_dir, &k);
     // The relay reconnects even if the Monk+ flag could not be removed.
-    let cleared = swap_key(&shared, k).await;
+    let cleared = swap_key(&shared, k).await.and(mirror::clear(&phone));
     shared.relay_kick.notify_one();
     cleared
 }
@@ -315,7 +319,8 @@ pub(crate) const PLUS_FILE: &str = "plus.on";
 pub(crate) async fn swap_key(shared: &Shared, k: crypto::Key) -> Result<(), String> {
     let mut key = shared.key.lock().await;
     *key = k;
-    flag(shared.data_dir.join(PLUS_FILE), false)
+    let seen = mirror::unpaired(&shared.data_dir).map_err(|e| e.to_string());
+    flag(shared.data_dir.join(PLUS_FILE), false).and(seen)
 }
 
 // Plan 7b: the chat window. Chats made here are records too, so they sync to the phone.
@@ -816,6 +821,7 @@ pub fn run() {
                 relay_kick: tokio::sync::Notify::new(),
                 data_dir,
                 resource_dir,
+                app: Default::default(),
             });
             // Test copy only (MONK_DATA_DIR): the phone's starter agents, so the agent switcher can be checked without a phone.
             if std::env::var("MONK_DATA_DIR").is_ok() && std::env::var("MONK_SEED_AGENTS").is_ok() {
@@ -842,6 +848,7 @@ pub fn run() {
             }
             app.manage(phone::Phone::new(&shared.data_dir, phone::secret_key(&shared.vault, &shared.data_dir)));
             tray(app, &shared)?;
+            let _ = shared.app.set(app.handle().clone());
             app.manage(shared.clone());
             // Started with the computer: stay in the tray until opened.
             if std::env::args().any(|a| a == "--tray") {
@@ -881,7 +888,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_list, phone::pdf_read, phone::notify, phone::old_things, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
+        .invoke_handler(tauri::generate_handler![phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_list, phone::pdf_read, phone::notify, phone::old_things, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::phone_state, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
         .build(tauri::generate_context!())
         .expect("error while building Monk AI")
         // Closing the window stops llama-server too, so it never keeps the memory and port after Monk AI quits.
@@ -913,6 +920,7 @@ pub(crate) mod tests {
             relay_kick: tokio::sync::Notify::new(),
             data_dir: dir.clone(),
             resource_dir: dir,
+            app: Default::default(),
         })
     }
 }

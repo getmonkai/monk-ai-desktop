@@ -9,6 +9,8 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use tauri::Manager;
+
 use crate::{Shared, crypto};
 
 pub const DEFAULT_PORT: u16 = 47100;
@@ -94,6 +96,13 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
     if !shared.replay.lock().await.fresh(id, t, now_ms()) {
         return None;
     }
+    {
+        // Not for a phone that was unpaired while its request was on the way.
+        let now_key = shared.key.lock().await;
+        if *now_key == key {
+            crate::mirror::saw(&shared.data_dir, now_ms());
+        }
+    }
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
     match req["op"].as_str() {
         Some("info") => {
@@ -122,8 +131,22 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
                 let out = tokio::task::spawn_blocking(move || {
                     // The phone's "Delete everything" takes the files of those chats too, never this computer's own keys.
                     let files = if op == "sync.wipe" { crate::phone::forget_chat_files(&shared.data_dir) } else { Ok(()) };
-                    let lines = sync_lines(&shared.store, &op, &body);
-                    match files {
+                    let mut lines = sync_lines(&shared.store, &op, &body);
+                    let mirrored = shared.app.get().map(|a| a.state::<crate::phone::Phone>()).map_or(Ok(()), |p| match op.as_str() {
+                        "sync.wipe" => crate::mirror::forget(&p),
+                        "sync.pull" => {
+                            // Under the key lock, like Monk+: a phone unpaired meanwhile leaves nothing behind.
+                            let now_key = shared.key.blocking_lock();
+                            let took = if body["phone"].is_object() && *now_key == key { crate::mirror::take(&p, &body["phone"]) } else { Ok(()) };
+                            // The phone sends itself only to a computer that says this, and only when it has something newer.
+                            if let Some(end) = lines.last_mut().filter(|l| l["done"] == true) {
+                                end["phoneHas"] = json!(crate::mirror::version(&p));
+                            }
+                            took
+                        }
+                        _ => Ok(()),
+                    });
+                    match files.and(mirrored) {
                         Ok(()) => lines,
                         Err(e) => vec![json!({ "error": e })],
                     }
@@ -397,9 +420,10 @@ mod tests {
         assert!(info(old, "6", json!({ "plus": false })).await && !on());
         assert!(info(old, "7", json!({})).await && !on());
         assert!(info(old, "8", json!({ "plus": true })).await && on());
+        assert!(crate::mirror::seen_at(&dir).is_some());
         crate::swap_key(&shared, new).await.unwrap();
-        assert!(!on());
-        assert!(!info(old, "9", json!({ "plus": true })).await && !on());
+        assert!(!on() && crate::mirror::seen_at(&dir).is_none());
+        assert!(!info(old, "9", json!({ "plus": true })).await && !on() && crate::mirror::seen_at(&dir).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

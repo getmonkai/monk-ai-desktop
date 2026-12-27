@@ -51,6 +51,8 @@ pub async fn start(binary: &Path, model: &Path, context: u32) -> Result<Server, 
         .args(["-c", &context.to_string(), "--host", "127.0.0.1", "--port", &port.to_string()])
         // jinja: tool calling. reasoning none: thoughts stay in the text as <think>, which the phone already splits.
         .args(["--jinja", "--reasoning-format", "none", "-ngl", "99", "--api-key", &api_key])
+        // Memory for chats left earlier (its own limit is 8 GB, too much beside other apps). An older chat is read again.
+        .args(["--cache-ram", "1024"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     // A vision model's image projector sits next to it as <name>.mmproj.gguf, downloaded with it.

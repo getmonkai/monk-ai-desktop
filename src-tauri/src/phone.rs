@@ -112,7 +112,13 @@ impl Phone {
 
     // Secrets are sealed in one file with a key from the system's own secure store: that store holds only short values
     // on Windows, and a connector's sign-in can be long.
-    fn secrets<T>(&self, change: bool, f: impl FnOnce(&mut BTreeMap<String, String>) -> T) -> Res<T> {
+    pub(crate) fn dir(&self) -> &Path {
+        &self.data
+    }
+    pub(crate) fn key(&self) -> &crypto::Key {
+        &self.secret_key
+    }
+    pub(crate) fn secrets<T>(&self, change: bool, f: impl FnOnce(&mut BTreeMap<String, String>) -> T) -> Res<T> {
         let file = self.data.join("secure.box");
         let mut s = self.secrets.lock().map_err(text)?;
         if s.is_none() {
@@ -603,12 +609,19 @@ fn ask_here(store: &Mutex<crate::store::Store>, v: &dyn keys::Vault, dir: &Path,
     }
 }
 
+// What the paired phone sent about itself, for the window (mirror.rs).
+#[tauri::command(async)]
+pub fn phone_state(p: P) -> Value {
+    crate::mirror::shown(&p)
+}
+
 // What the paired phone asks this computer over the network, asked by the window here: sync and computer tasks.
 #[tauri::command(async)]
-pub fn local_ask(window: tauri::WebviewWindow, shared: S, op: String, body: Value) -> Res<Vec<Value>> {
+pub fn local_ask(window: tauri::WebviewWindow, shared: S, p: P, op: String, body: Value) -> Res<Vec<Value>> {
     // The next start runs the upgrade again, which must not bring the old window's choices back.
     if op == "sync.wipe" {
         let _ = window.eval(FORGET_OLD_WINDOW);
+        crate::mirror::forget(&p)?;
     }
     ask_here(&shared.store, &shared.vault, &shared.data_dir, &op, body)
 }
