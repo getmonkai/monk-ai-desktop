@@ -145,6 +145,7 @@ pub fn clean_transcript(raw: &str) -> String {
 }
 
 pub async fn run(program: &Path, args: &[String]) -> Result<String, String> {
+    let _work = crate::updates::work();
     if !program.exists() {
         return Err("The speech programs are missing from this install.".into());
     }

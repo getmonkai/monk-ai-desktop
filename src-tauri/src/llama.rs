@@ -35,6 +35,8 @@ fn free_port() -> std::io::Result<u16> {
 }
 
 pub async fn start(binary: &Path, model: &Path, context: u32) -> Result<Server, String> {
+    let _work = crate::updates::work();
+    crate::updates::STOPPED.store(false, std::sync::atomic::Ordering::SeqCst);
     // An imported model's file may have moved since it was remembered.
     if !model.exists() {
         return Err("Model file not found.".into());

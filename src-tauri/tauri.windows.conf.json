@@ -9,7 +9,8 @@
         "minWidth": 820,
         "minHeight": 560,
         "maximizable": true,
-        "decorations": false
+        "decorations": false,
+        "visible": false
       }
     ]
   }

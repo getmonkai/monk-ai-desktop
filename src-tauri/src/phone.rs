@@ -399,6 +399,7 @@ fn web_url(u: &str) -> Res<reqwest::Url> {
 // (4 bytes), the head, then the body.
 #[tauri::command]
 pub async fn http(p: P<'_>, id: u32, ask: Ask) -> Res<Response> {
+    let _work = crate::updates::work();
     let stop = p.job(id);
     let work = async {
         let method = reqwest::Method::from_bytes(ask.method.as_deref().unwrap_or("GET").as_bytes()).map_err(text)?;
@@ -430,6 +431,7 @@ pub async fn http(p: P<'_>, id: u32, ask: Ask) -> Res<Response> {
 
 #[tauri::command]
 pub async fn fetch_file(p: P<'_>, id: u32, url: String, path: String, on: Channel<Value>) -> Res<u64> {
+    let _work = crate::updates::work();
     let stop = p.job(id);
     let to = p.path(&path)?;
     let work = async {
@@ -465,6 +467,7 @@ pub async fn fetch_file(p: P<'_>, id: u32, url: String, path: String, on: Channe
 
 #[tauri::command(async)]
 pub fn unpack(p: P, path: String, to: String) -> Res<()> {
+    let _work = crate::updates::work();
     let f = std::fs::File::open(p.path(&path)?).map_err(text)?;
     // unpack_in's rule applies: an entry that would land outside the folder is skipped, not written.
     tar::Archive::new(bzip2::read::BzDecoder::new(std::io::BufReader::new(f))).unpack(p.path(&to)?).map_err(text)

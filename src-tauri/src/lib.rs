@@ -204,6 +204,7 @@ async fn fetch_exact(app: &tauri::AppHandle, id: &str, url: &str, done: &std::pa
 
 // base and all: progress across several files of one download (0 and 0 for a single file).
 async fn fetch(app: &tauri::AppHandle, id: &str, url: &str, done: &std::path::Path, base: u64, all: u64) -> Result<(), String> {
+    let _work = updates::work();
     if done.exists() {
         return Ok(());
     }
@@ -749,6 +750,7 @@ fn tray(app: &tauri::App, shared: &Shared) -> tauri::Result<()> {
             let _ = away_to(app, &s, !relay::away_on(&s.data_dir));
         }
         "stop" => {
+            updates::STOPPED.store(true, Ordering::SeqCst);
             let s = app.state::<Arc<Shared>>().inner().clone();
             tauri::async_runtime::spawn(async move {
                 let mut st = s.state.lock().await;
@@ -795,7 +797,7 @@ pub fn run() {
     }
     let mut app = tauri::Builder::default();
     // A test copy may run beside the installed app.
-    if std::env::var("MONK_DATA_DIR").is_err() {
+    if std::env::var("MONK_DATA_DIR").is_err() || option_env!("MONK_TEST_BUILD").is_some() {
         // First, so a second start only brings the open window forward. That is also how Windows and Linux hand over a
         // monkai:// address (a service's sign-in coming back from the browser).
         app = app.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)));
@@ -861,11 +863,10 @@ pub fn run() {
             tray(app, &shared)?;
             let _ = shared.app.set(app.handle().clone());
             app.manage(shared.clone());
-            // Started with the computer: stay in the tray until opened.
-            if std::env::args().any(|a| a == "--tray") {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.hide();
-                }
+            // Started with the computer, or updated while the window was closed: stay in the tray until opened. The window is
+            // made hidden (tauri.conf.json), so nothing flashes.
+            if !updates::starts_hidden(&shared.data_dir, std::env::args().any(|a| a == "--tray")) {
+                show_window(app.handle());
             }
             tauri::async_runtime::spawn(link::serve(shared.clone()));
             tauri::async_runtime::spawn(relay::run(shared.clone()));
@@ -891,6 +892,7 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = e {
                 api.prevent_close();
                 let _ = w.hide();
+                updates::used();
                 // Say once per run where it went.
                 static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -899,7 +901,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![updates::update_check, phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_list, phone::pdf_read, phone::notify, phone::old_things, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::phone_state, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
+        .invoke_handler(tauri::generate_handler![updates::update_check, updates::update_waiting, updates::update_install, phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_list, phone::pdf_read, phone::notify, phone::old_things, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::phone_state, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
         .build(tauri::generate_context!())
         .expect("error while building Monk AI")
         // Closing the window stops llama-server too, so it never keeps the memory and port after Monk AI quits.

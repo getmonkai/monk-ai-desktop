@@ -103,6 +103,7 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
             crate::mirror::saw(&shared.data_dir, now_ms());
         }
     }
+    let work = crate::updates::work();
     let (tx, rx) = tokio::sync::mpsc::channel::<Value>(64);
     match req["op"].as_str() {
         Some("info") => {
@@ -128,6 +129,7 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
         Some(op @ ("sync.push" | "sync.pull" | "sync.wipe")) => {
             let (op, body, shared) = (op.to_string(), req["body"].clone(), shared.clone());
             tokio::spawn(async move {
+                let _work = work;
                 let out = tokio::task::spawn_blocking(move || {
                     // The phone's "Delete everything" takes the files of those chats too, never this computer's own keys.
                     let files = if op == "sync.wipe" { crate::phone::forget_chat_files(&shared.data_dir) } else { Ok(()) };
@@ -163,6 +165,7 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
         Some("task") => {
             let (body, data_dir) = (req["body"].clone(), shared.data_dir.clone());
             tokio::spawn(async move {
+                let _work = work;
                 let out = tokio::task::spawn_blocking(move || crate::tasks::dispatch(&body, &data_dir)).await.unwrap_or_default();
                 let _ = tx.send(out).await;
             });
@@ -264,6 +267,7 @@ fn to_openai(b: &Value) -> Value {
 }
 
 pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::sync::mpsc::Sender<Value>) {
+    let _work = crate::updates::work();
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
     let body = to_openai(&body);
     let res = match reqwest::Client::new().post(url).bearer_auth(api_key).json(&body).send().await {
