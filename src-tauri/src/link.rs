@@ -398,6 +398,15 @@ mod tests {
     }
 
     #[test]
+    fn skills_are_kept_and_sent_on() {
+        let s = store();
+        sync_lines(&s, "sync.push", &json!({ "records": [{ "table": "skills", "id": "k1", "updated_at": 1, "deleted": 0, "data": { "name": "Weekly report", "steps": "[]" } }] }));
+        let p = sync_lines(&s, "sync.pull", &json!({ "after": 0 }));
+        assert_eq!(p[0]["records"][0]["table"], "skills");
+        assert_eq!(p[0]["records"][0]["data"]["name"], "Weekly report");
+    }
+
+    #[test]
     fn unknown_table_is_refused() {
         let s = store();
         let r = sync_lines(&s, "sync.push", &json!({ "records": [{ "table": "settings", "id": "x", "updated_at": 1, "deleted": 0, "data": {} }] }));
