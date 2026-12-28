@@ -55,15 +55,18 @@ jobs:
             code=0; src-tauri/sherpa/bin/$p${{ runner.os == 'Windows' && '.exe' || '' }} --help > /dev/null 2>&1 || code=$?
             echo "$p exit $code"; [ $code -le 1 ]
           done
-      # Signs the packages the installed apps update themselves with. Without the key the build stops here.
       - run: npx tauri build --target ${{ matrix.target }}
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      # What an installed Mac app updates itself with. Updates are signed by hand (scripts/latest.mjs), so the key is not on GitHub.
+      - name: Pack the Mac app
+        if: runner.os == 'macOS'
+        working-directory: src-tauri/target/${{ matrix.target }}/release/bundle/macos
+        run: |
+          v=$(node -p "require('$GITHUB_WORKSPACE/src-tauri/tauri.conf.json').version")
+          COPYFILE_DISABLE=1 tar czf "Monk AI_${v}_${{ matrix.llama == 'mac-arm64' && 'aarch64' || 'x64' }}.app.tar.gz" "Monk AI.app"
       - uses: actions/upload-artifact@v4
         with:
           name: monk-ai-${{ matrix.name }}
           path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/*/*.sig
             src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
             src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
             src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
@@ -76,7 +79,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/*/*.sig
             src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
             src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
             src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
