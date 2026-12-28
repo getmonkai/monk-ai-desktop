@@ -1,6 +1,6 @@
 [package]
 name = "monk-desktop"
-version = "1.2.2"
+version = "1.2.3"
 description = "Monk AI for your computer: runs bigger models and lets your phone use them"
 authors = ["Monk AI"]
 edition = "2024"
@@ -47,6 +47,7 @@ tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust", "vendored"] }
 pdf-extract = "0.12.1"
 lopdf = { version = "0.42", default-features = false }
+tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "zip"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_System_Power"] }

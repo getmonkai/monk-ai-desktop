@@ -19,6 +19,7 @@ mod web;
 mod attach;
 mod voice;
 mod relay;
+mod updates;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -784,6 +785,14 @@ fn set_vault(shared: tauri::State<'_, Arc<Shared>>, path: Option<String>) -> Res
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // A build made to try out updating stays a test copy, also after the installer has started it again.
+    if let Some(d) = option_env!("MONK_TEST_BUILD") {
+        // Before any other thread runs.
+        unsafe {
+            std::env::set_var("MONK_DATA_DIR", d);
+            std::env::set_var("MONK_PORT", "47564");
+        }
+    }
     let mut app = tauri::Builder::default();
     // A test copy may run beside the installed app.
     if std::env::var("MONK_DATA_DIR").is_err() {
@@ -796,11 +805,13 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--tray"])))
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             // MONK_DATA_DIR: a separate data folder and key names, for a test copy that must not touch the real pairing.
             let test_dir = std::env::var("MONK_DATA_DIR").ok().map(PathBuf::from);
             let vault = keys::OsVault(if test_dir.is_some() { "Monk AI test" } else { "Monk AI" });
             let data_dir = match test_dir { Some(d) => d, None => app.path().app_data_dir()? };
+            updates::install_waiting(app.handle(), &data_dir);
             let resource_dir = app.path().resource_dir()?;
             let (pairing, src_a) = keys::load_or_create(&vault, "pairing", &data_dir);
             // The test copy writes its pairing code for the end-to-end check (never the real app).
@@ -888,7 +899,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_list, phone::pdf_read, phone::notify, phone::old_things, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::phone_state, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
+        .invoke_handler(tauri::generate_handler![updates::update_check, phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_list, phone::pdf_read, phone::notify, phone::old_things, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::phone_state, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
         .build(tauri::generate_context!())
         .expect("error while building Monk AI")
         // Closing the window stops llama-server too, so it never keeps the memory and port after Monk AI quits.
