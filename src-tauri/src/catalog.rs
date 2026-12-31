@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 const BUNDLED: &str = include_str!("../../catalog/models.json");
-const URL: &str = "https://raw.githubusercontent.com/maximaripov/monk-ai-desktop/main/catalog/models.json";
+const URL: &str = "https://raw.githubusercontent.com/getmonkai/monk-ai-desktop/main/catalog/models.json";
 const FILE: &str = "models-list.json";
 const FOUND: &str = "found-models.json";
 const FRESH: Duration = Duration::from_secs(12 * 3600);

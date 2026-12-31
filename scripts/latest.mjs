@@ -29,7 +29,7 @@ for (const [keys, end] of WANT) {
   const signature = fs.readFileSync(path.join(dir, `${name}.sig`), 'utf8').trim();
   // The app installs nothing whose signature does not name its version.
   if (!Buffer.from(signature, 'base64').toString().includes(`version:${version}`)) throw new Error(`${name}: the version is not in the signature`);
-  for (const k of keys) platforms[k] = { signature, url: `https://github.com/maximaripov/monk-ai-desktop/releases/download/v${version}/${name}` };
+  for (const k of keys) platforms[k] = { signature, url: `https://github.com/getmonkai/monk-ai-desktop/releases/download/v${version}/${name}` };
 }
 fs.writeFileSync(path.join(dir, 'latest.json'), JSON.stringify({ version, pub_date: new Date().toISOString(), platforms }, null, 2));
 console.log(`latest.json: ${version}, ${Object.keys(platforms).join(', ')}`);
