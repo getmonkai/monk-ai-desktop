@@ -257,6 +257,11 @@ fn to_openai(b: &Value) -> Value {
     }
     // Small numbers are the phone's short passes (titles, cards). Anything else is a reply, which has no limit: it ends
     // when the model is done or the context is full.
+    // The most a thought may take, so a small model that goes round in circles still answers.
+    if let Some(v) = b["thinking_budget_tokens"].as_u64() {
+        out["thinking_budget_tokens"] = json!(v);
+        out["reasoning_budget_message"] = b["thinking_budget_message"].clone();
+    }
     out["max_tokens"] = json!(b["n_predict"].as_u64().filter(|n| *n <= 4096).map_or(-1, |n| n as i64));
     out["chat_template_kwargs"] = json!({ "enable_thinking": b["enable_thinking"].as_bool().unwrap_or(false) });
     // JSON output: a thinking model's <think> breaks the grammar, so have llama-server take the thought out first.
@@ -264,6 +269,15 @@ fn to_openai(b: &Value) -> Value {
         out["reasoning_format"] = json!("deepseek");
     }
     out
+}
+
+// Whether the context was full, and the error to show when it was something else.
+fn how_it_ended(finish: &str, failed: Option<String>, no_limit: bool) -> (bool, Option<String>) {
+    match failed {
+        Some(e) if e.to_lowercase().contains("context") => (true, None),
+        Some(e) => (false, Some(e)),
+        None => (finish == "length" && no_limit, None),
+    }
 }
 
 pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::sync::mpsc::Sender<Value>) {
@@ -285,9 +299,16 @@ pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::syn
     let mut calls: Vec<Value> = Vec::new();
     let mut usage = json!({});
     let mut finish = String::new();
+    let mut tps = json!(null);
+    // A stream that broke, or said "error" half way, used to look like a finished reply, so it stopped with no reason.
+    let mut failed: Option<String> = None;
     let mut buf = String::new();
     let mut stream = res.bytes_stream();
-    while let Some(Ok(chunk)) = stream.next().await {
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            failed = Some("The model stopped in the middle of the answer.".into());
+            break;
+        };
         buf.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(i) = buf.find('\n') {
             let line = buf[..i].trim().to_string();
@@ -297,6 +318,13 @@ pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::syn
                 continue;
             }
             let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            if v["error"].is_object() {
+                let why = v["error"]["message"].as_str().unwrap_or("The model stopped in the middle of the answer.");
+                failed = Some(why.to_string());
+            }
+            if v["timings"]["predicted_per_second"].is_number() {
+                tps = v["timings"]["predicted_per_second"].clone();
+            }
             if v["usage"].is_object() {
                 usage = v["usage"].clone();
             }
@@ -330,7 +358,12 @@ pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::syn
             }
         }
     }
-    let out_of_room = finish == "length" && body["max_tokens"] == -1;
+    let (out_of_room, error) = how_it_ended(&finish, failed, body["max_tokens"] == -1);
+    // What was written is kept, with the reason beside it. With nothing written the error stands alone.
+    if let Some(e) = error.clone().filter(|_| content.is_empty()) {
+        let _ = tx.send(json!({ "error": e })).await;
+        return;
+    }
     let _ = tx
         .send(json!({
             "done": true,
@@ -338,6 +371,8 @@ pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::syn
             "tool_calls": calls,
             "tokens_evaluated": usage["prompt_tokens"].as_u64().unwrap_or(0),
             "tokens_predicted": usage["completion_tokens"].as_u64().unwrap_or(0),
+            "tps": tps,
+            "broke": error.is_some(),
             // Without a token limit, "length" means the context is full.
             "context_full": out_of_room,
         }))
@@ -364,6 +399,22 @@ mod tests {
     }
     fn recs(n: usize) -> Value {
         json!({ "records": (0..n).map(|i| json!({ "table": "notes", "id": format!("n{i}"), "updated_at": 1, "deleted": 0, "data": { "title": "t" } })).collect::<Vec<_>>() })
+    }
+
+    #[test]
+    fn a_reply_that_breaks_off_says_why() {
+        assert_eq!(how_it_ended("length", None, true), (true, None));
+        assert_eq!(how_it_ended("length", None, false), (false, None));
+        assert_eq!(how_it_ended("stop", None, true), (false, None));
+        assert_eq!(how_it_ended("", Some("Context size has been exceeded.".into()), true), (true, None));
+        assert_eq!(how_it_ended("", Some("boom".into()), true), (false, Some("boom".into())));
+    }
+
+    #[test]
+    fn a_thought_gets_its_limit_only_when_one_is_set() {
+        let on = to_openai(&json!({ "thinking_budget_tokens": 3072, "thinking_budget_message": "Enough." }));
+        assert_eq!((&on["thinking_budget_tokens"], &on["reasoning_budget_message"]), (&json!(3072), &json!("Enough.")));
+        assert!(to_openai(&json!({ "thinking_budget_tokens": -1 }))["thinking_budget_tokens"].is_null());
     }
 
     #[test]
