@@ -1,10 +1,12 @@
 // Files and photos sent with a message, as on the phone (src/files/readFile.ts, limits.ts, llm/prompt.ts withAttachments).
 // They stay on this computer, in attachments/<message id>.json next to the data; like the phone's, they never sync.
+// Each file is sealed (crypto.rs); one from an older version is plain JSON and is sealed when read.
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde_json::{json, Value};
 
+use crate::crypto::{self, Key};
 use crate::store::Record;
 
 pub const MAX_ATTACHMENTS: usize = 3;
@@ -52,14 +54,49 @@ fn path_of(dir: &Path, message_id: &str) -> PathBuf {
     dir.join("attachments").join(format!("{safe}.json"))
 }
 
-pub fn save(dir: &Path, message_id: &str, items: &[Value]) -> std::io::Result<()> {
-    let p = path_of(dir, message_id);
-    std::fs::create_dir_all(p.parent().unwrap())?;
-    std::fs::write(p, Value::Array(items.to_vec()).to_string())
+// The name a sealed file is bound to.
+fn name_of(p: &Path) -> String {
+    format!("attachments/{}", p.file_name().unwrap_or_default().to_string_lossy())
 }
 
-pub fn load(dir: &Path, message_id: &str) -> Vec<Value> {
-    std::fs::read_to_string(path_of(dir, message_id)).ok().and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok()).unwrap_or_default()
+// Written beside the old one and swapped in, so a crash never leaves half a file.
+fn write(p: &Path, key: &Key, plain: &[u8]) -> std::io::Result<()> {
+    let part = p.with_extension("part");
+    std::fs::write(&part, crypto::seal_file(key, &name_of(p), plain))?;
+    std::fs::rename(part, p)
+}
+
+pub fn save(dir: &Path, key: &Key, message_id: &str, items: &[Value]) -> std::io::Result<()> {
+    let p = path_of(dir, message_id);
+    std::fs::create_dir_all(p.parent().unwrap())?;
+    write(&p, key, Value::Array(items.to_vec()).to_string().as_bytes())
+}
+
+pub fn load(dir: &Path, key: &Key, message_id: &str) -> Vec<Value> {
+    let p = path_of(dir, message_id);
+    let Ok(raw) = std::fs::read(&p) else { return vec![] };
+    let sealed = raw.starts_with(crypto::FILE_MAGIC);
+    let plain = if sealed { crypto::open_file(key, &name_of(&p), &raw) } else { Some(raw) };
+    let Some((plain, items)) = plain.and_then(|b| serde_json::from_slice::<Vec<Value>>(&b).ok().map(|v| (b, v))) else { return vec![] };
+    if !sealed {
+        // If this fails the file stays as it was, and the next read tries again.
+        let _ = write(&p, key, &plain);
+    }
+    items
+}
+
+// At the start, so files from an older version do not wait for their chat to be opened again.
+pub fn seal_old(dir: &Path, key: &Key) {
+    for e in std::fs::read_dir(dir.join("attachments")).into_iter().flatten().flatten() {
+        let p = e.path();
+        if let Some(id) = p.file_stem().and_then(|s| s.to_str()).filter(|_| p.extension().is_some_and(|x| x == "json")) {
+            let mut head = [0u8; 6];
+            let done = std::fs::File::open(&p).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head)).is_ok() && head == crypto::FILE_MAGIC;
+            if !done {
+                load(dir, key, id);
+            }
+        }
+    }
 }
 
 // The phone's withAttachments: files go into the message text, sharing one cap; photos go as images only on the newest
@@ -140,10 +177,38 @@ mod tests {
     #[test]
     fn attachments_are_kept_per_message_and_ids_cannot_escape() {
         let dir = std::env::temp_dir().join(format!("monk-attach-{}", std::process::id()));
-        save(&dir, "m1", &[json!({ "kind": "document", "name": "a", "data": "t" })]).unwrap();
-        assert_eq!(load(&dir, "m1")[0]["data"], "t");
-        assert!(load(&dir, "../m1").len() == 0 || path_of(&dir, "../m1").starts_with(dir.join("attachments")));
-        assert!(load(&dir, "none").is_empty());
+        let k = [6u8; 32];
+        save(&dir, &k, "m1", &[json!({ "kind": "document", "name": "a", "data": "t" })]).unwrap();
+        assert_eq!(load(&dir, &k, "m1")[0]["data"], "t");
+        assert!(load(&dir, &k, "../m1").len() == 0 || path_of(&dir, "../m1").starts_with(dir.join("attachments")));
+        assert!(load(&dir, &k, "none").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sealed_files_reject_tampering_swaps_and_other_keys_and_old_ones_are_sealed() {
+        let dir = std::env::temp_dir().join(format!("monk-sealed-{}", std::process::id()));
+        let k = crypto::file_key(&[6u8; 32]);
+        assert_ne!(k, [6u8; 32]);
+        save(&dir, &k, "m1", &[json!({ "data": "secret words" })]).unwrap();
+        let p = path_of(&dir, "m1");
+        let mut raw = std::fs::read(&p).unwrap();
+        assert!(raw.starts_with(crypto::FILE_MAGIC) && !raw.windows(6).any(|w| w == b"secret"));
+        assert!(load(&dir, &[9u8; 32], "m1").is_empty());
+        std::fs::copy(&p, path_of(&dir, "m2")).unwrap();
+        assert!(load(&dir, &k, "m2").is_empty());
+        *raw.last_mut().unwrap() ^= 1;
+        std::fs::write(&p, &raw).unwrap();
+        assert!(load(&dir, &k, "m1").is_empty());
+        for id in ["old1", "old2"] {
+            std::fs::write(path_of(&dir, id), r#"[{"data":"secret words"}]"#).unwrap();
+        }
+        assert_eq!(load(&dir, &k, "old1")[0]["data"], "secret words");
+        seal_old(&dir, &k);
+        for id in ["old1", "old2"] {
+            assert!(std::fs::read(path_of(&dir, id)).unwrap().starts_with(crypto::FILE_MAGIC), "{id}");
+            assert_eq!(load(&dir, &k, id)[0]["data"], "secret words");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

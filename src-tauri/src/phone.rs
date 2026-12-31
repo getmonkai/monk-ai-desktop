@@ -244,6 +244,35 @@ pub enum FileOp {
     Copy { path: String, to: String },
 }
 
+// What the screens write to the cache (a recording, a file a task fetched) is sealed, bound to its path there; fs_read,
+// pdf_read and save_file open it. Picked files are not: they can be second names of the person's own files.
+// shortcut: a sealed file in a folder that is moved would not open; no screen moves a cache folder.
+fn cache_name(p: &Phone, f: &Path) -> Option<String> {
+    let rel = f.strip_prefix(p.data.join("app").join("cache")).ok()?;
+    Some(format!("cache/{}", rel.to_string_lossy().replace('\\', "/")))
+}
+
+fn is_sealed(p: &Phone, f: &Path) -> bool {
+    let mut head = [0u8; 6];
+    cache_name(p, f).is_some() && std::fs::File::open(f).and_then(|mut x| std::io::Read::read_exact(&mut x, &mut head)).is_ok() && head == crypto::FILE_MAGIC
+}
+
+fn write_file(p: &Phone, f: &Path, bytes: Vec<u8>) -> Res<()> {
+    let bytes = match cache_name(p, f) {
+        Some(name) => crypto::seal_file(&crypto::file_key(&p.secret_key), &name, &bytes),
+        None => bytes,
+    };
+    std::fs::write(f, bytes).map_err(text)
+}
+
+fn read_file(p: &Phone, f: &Path) -> Res<Vec<u8>> {
+    let raw = std::fs::read(f).map_err(text)?;
+    match cache_name(p, f) {
+        Some(name) if raw.starts_with(crypto::FILE_MAGIC) => crypto::open_file(&crypto::file_key(&p.secret_key), &name, &raw).ok_or_else(|| "That file could not be opened.".into()),
+        _ => Ok(raw),
+    }
+}
+
 fn file_op(p: &Phone, op: FileOp) -> Res<()> {
     let ready = |f: &Path| f.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(text);
     match op {
@@ -255,7 +284,7 @@ fn file_op(p: &Phone, op: FileOp) -> Res<()> {
                 Some(b) => B64.decode(b).map_err(text)?,
                 None => t.unwrap_or_default().into_bytes(),
             };
-            std::fs::write(f, bytes).map_err(text)
+            write_file(p, &f, bytes)
         }
         FileOp::Delete { path } => {
             let f = p.path(&path)?;
@@ -268,11 +297,19 @@ fn file_op(p: &Phone, op: FileOp) -> Res<()> {
         FileOp::Move { path, to } => {
             let (a, b) = (p.path(&path)?, p.path(&to)?);
             ready(&b)?;
+            // A sealed file is bound to its path, so it is sealed again under the new one.
+            if a != b && is_sealed(p, &a) {
+                write_file(p, &b, read_file(p, &a)?)?;
+                return std::fs::remove_file(a).map_err(text);
+            }
             std::fs::rename(a, b).map_err(text)
         }
         FileOp::Copy { path, to } => {
             let (a, b) = (p.path(&path)?, p.path(&to)?);
             ready(&b)?;
+            if is_sealed(p, &a) {
+                return write_file(p, &b, read_file(p, &a)?);
+            }
             std::fs::copy(a, b).map(|_| ()).map_err(text)
         }
     }
@@ -294,7 +331,7 @@ pub fn fs_list(p: P, path: String) -> Res<Vec<Value>> {
 // A PDF's text, as the phone's own reader gives it.
 #[tauri::command(async)]
 pub fn pdf_read(p: P, path: String) -> Res<Value> {
-    let bytes = std::fs::read(p.path(&path)?).map_err(text)?;
+    let bytes = read_file(&p, &p.path(&path)?)?;
     let doc = lopdf::Document::load_mem(&bytes);
     let locked = doc.as_ref().is_ok_and(|d| d.is_encrypted()) || matches!(doc, Err(lopdf::Error::InvalidPassword));
     let words = if locked { String::new() } else { crate::attach::pdf_text(&bytes).unwrap_or_default() };
@@ -309,7 +346,7 @@ pub fn notify(app: tauri::AppHandle, title: String, body: String) -> Res<()> {
 
 #[tauri::command(async)]
 pub fn fs_read(p: P, path: String) -> Res<Response> {
-    std::fs::read(p.path(&path)?).map(Response::new).map_err(text)
+    read_file(&p, &p.path(&path)?).map(Response::new)
 }
 
 #[tauri::command(async)]
@@ -355,6 +392,9 @@ pub async fn save_file(app: tauri::AppHandle, p: P<'_>, path: String) -> Res<boo
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().set_file_name(from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).save_file(move |f| drop(tx.send(f)));
     let Some(to) = rx.await.map_err(text)?.and_then(|f| f.into_path().ok()) else { return Ok(false) };
+    if is_sealed(&p, &from) {
+        return std::fs::write(to, read_file(&p, &from)?).map(|_| true).map_err(text);
+    }
     tokio::fs::copy(from, to).await.map(|_| true).map_err(text)
 }
 
@@ -476,15 +516,15 @@ pub fn unpack(p: P, path: String, to: String) -> Res<()> {
 // ---------- the model ----------
 // The same model server the paired phone uses, so only one model is ever in memory.
 #[tauri::command]
-pub async fn llm_start(shared: S<'_>, p: P<'_>, path: String, name: String, context: u32) -> Res<Value> {
+pub async fn llm_start(shared: S<'_>, p: P<'_>, path: String, name: String, context: u32, gpu_layers: Option<u32>) -> Res<Value> {
     let file = p.path(&path)?;
     let mut st = shared.state.lock().await;
-    let context = context.clamp(512, 131_072);
-    if !st.server.as_ref().is_some_and(|s| s.context == context && s.model == file) {
+    let context = llama::context_or_default(Some(context));
+    if !st.server.as_ref().is_some_and(|s| s.context == context && s.model == file && s.gpu_layers == gpu_layers) {
         st.server = None;
         st.model_name = None;
         st.loading = true;
-        let r = llama::start(&llama::binary_in(&shared.resource_dir), &file, context).await;
+        let r = llama::start(&llama::binary_in(&shared.resource_dir), &file, context, gpu_layers).await;
         st.loading = false;
         st.server = Some(r?);
         st.model_name = Some(name);
@@ -612,6 +652,18 @@ fn ask_here(store: &Mutex<crate::store::Store>, v: &dyn keys::Vault, dir: &Path,
     }
 }
 
+// This computer's own usage, as the window last wrote it down (computer/over/src/computer/phoneData.ts).
+pub fn own_usage(p: &Phone) -> Value {
+    let rows = p.all("SELECT value FROM settings WHERE key = 'usage.own'", &[]);
+    rows.ok().and_then(|r| serde_json::from_str(r.first()?["value"].as_str()?).ok()).unwrap_or(Value::Null)
+}
+
+// The reply being written in the window, for a paired phone that listens.
+#[tauri::command]
+pub fn live_say(shared: S, live: Value) {
+    let _ = shared.live.send(json!({ "chat": live["chat"], "text": live["text"] }));
+}
+
 // What the paired phone sent about itself, for the window (mirror.rs).
 #[tauri::command(async)]
 pub fn phone_state(p: P) -> Value {
@@ -626,7 +678,12 @@ pub fn local_ask(window: tauri::WebviewWindow, shared: S, p: P, op: String, body
         let _ = window.eval(FORGET_OLD_WINDOW);
         crate::mirror::forget(&p)?;
     }
-    ask_here(&shared.store, &shared.vault, &shared.data_dir, &op, body)
+    let news = op == "sync.push" && body["records"].as_array().is_some_and(|r| !r.is_empty());
+    let out = ask_here(&shared.store, &shared.vault, &shared.data_dir, &op, body);
+    if news {
+        let _ = shared.live.send(json!({ "news": true }));
+    }
+    out
 }
 
 // ---------- voice ----------
@@ -721,6 +778,31 @@ mod tests {
         }
         assert!(file_op(&p, FileOp::Delete { path: "/doc".into() }).is_err());
         assert!(file_op(&p, FileOp::Delete { path: "/doc/models/".into() }).is_err());
+    }
+
+    #[test]
+    fn cache_files_are_sealed_and_picked_files_are_left_alone() {
+        let p = phone();
+        let write = |path: &str| FileOp::Write { path: path.into(), text: Some("secret words".into()), base64: None };
+        let get = |path: &str| read_file(&p, &p.path(path).unwrap());
+        let raw = |path: &str| std::fs::read(p.path(path).unwrap()).unwrap();
+        file_op(&p, write("/cache/a.txt")).unwrap();
+        file_op(&p, FileOp::Copy { path: "/cache/a.txt".into(), to: "/cache/b.txt".into() }).unwrap();
+        file_op(&p, FileOp::Move { path: "/cache/a.txt".into(), to: "/cache/x/c.txt".into() }).unwrap();
+        for f in ["/cache/b.txt", "/cache/x/c.txt"] {
+            assert!(raw(f).starts_with(crypto::FILE_MAGIC) && !raw(f).windows(6).any(|w| w == b"secret"), "{f}");
+            assert_eq!(get(f).unwrap(), b"secret words");
+        }
+        std::fs::copy(p.path("/cache/b.txt").unwrap(), p.path("/cache/x/c.txt").unwrap()).unwrap();
+        assert!(get("/cache/x/c.txt").is_err());
+        // The person's own file, linked in by the picker, is read and never rewritten.
+        let own = p.data.join("own.txt");
+        std::fs::write(&own, "mine").unwrap();
+        std::fs::hard_link(&own, p.path("/cache/picked.txt").unwrap()).unwrap();
+        assert_eq!(get("/cache/picked.txt").unwrap(), b"mine");
+        assert_eq!(std::fs::read(&own).unwrap(), b"mine");
+        file_op(&p, write("/doc/kept.txt")).unwrap();
+        assert_eq!(raw("/doc/kept.txt"), b"secret words");
     }
 
     #[test]

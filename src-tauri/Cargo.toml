@@ -28,6 +28,8 @@ axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "native-tls"] }
 futures-util = "0.3"
 crypto_secretbox = "0.1"
+# Sealed files on this computer (crypto.rs): XChaCha20-Poly1305 with the file's name authenticated.
+chacha20poly1305 = "0.10"
 rand = "0.8"
 base64 = "0.22"
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }

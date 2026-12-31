@@ -5,3 +5,8 @@ LIBSQLITE3_FLAGS = "-DSQLCIPHER_CRYPTO_CUSTOM=monk_cipher_setup"
 # The processor's own AES on ARM; without this the aes crate does it in software there.
 [target.'cfg(target_arch = "aarch64")']
 rustflags = ["--cfg", "aes_armv8"]
+
+# The aes crate cannot ask Windows on ARM what the processor has, so it would still use software. Every PC that Windows 11 on ARM
+# supports has AES (a Raspberry Pi 4 does not): say so when building.
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+aes"]

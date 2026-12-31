@@ -1,10 +1,13 @@
 // The phone and the computer share one 32-byte key from the QR code. Every message is a NaCl secretbox
 // (XSalsa20-Poly1305, same as tweetnacl on the phone) with a fresh random nonce, sent as base64(nonce || box).
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use chacha20poly1305::XChaCha20Poly1305;
 use crypto_secretbox::{
     KeyInit, XSalsa20Poly1305,
-    aead::{Aead, AeadCore, OsRng},
+    aead::{Aead, AeadCore, OsRng, Payload},
 };
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
 pub type Key = [u8; 32];
 
@@ -25,6 +28,27 @@ pub fn open(key: &Key, text: &str) -> Option<Vec<u8>> {
     }
     let (nonce, boxed) = raw.split_at(24);
     XSalsa20Poly1305::new(key.into()).decrypt(nonce.into(), boxed).ok()
+}
+
+// Files on this computer: XChaCha20-Poly1305 with a fresh nonce, as magic (with version) || nonce || box. The file's own
+// name is authenticated too, so one sealed file cannot stand in for another. They get their own key, not the storage key.
+pub const FILE_MAGIC: &[u8] = b"MONKF\x01";
+
+pub fn file_key(storage: &Key) -> Key {
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(storage).expect("any length");
+    m.update(b"monk files v1");
+    m.finalize().into_bytes().into()
+}
+
+pub fn seal_file(key: &Key, name: &str, plain: &[u8]) -> Vec<u8> {
+    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let boxed = XChaCha20Poly1305::new(key.into()).encrypt(&nonce, Payload { msg: plain, aad: name.as_bytes() }).expect("encrypt");
+    [FILE_MAGIC, &nonce, &boxed].concat()
+}
+
+pub fn open_file(key: &Key, name: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+    let (nonce, boxed) = sealed.strip_prefix(FILE_MAGIC)?.split_at_checked(24)?;
+    XChaCha20Poly1305::new(key.into()).decrypt(nonce.into(), Payload { msg: boxed, aad: name.as_bytes() }).ok()
 }
 
 #[cfg(test)]

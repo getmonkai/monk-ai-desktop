@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 use crate::{Shared, crypto};
 
@@ -117,6 +117,32 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
             let st = shared.state.lock().await;
             let _ = tx.try_send(json!({ "model": st.model_name, "contextTokens": st.server.as_ref().map_or(crate::llama::CONTEXT_TOKENS, |s| s.context), "ready": st.server.is_some(), "name": computer_name(), "commands": crate::tasks::commands_allowed(&shared.data_dir) }));
         }
+        // The reply the phone is writing, for this computer's window (src/computer/live.ts). Shown, never saved.
+        Some("live.push") => {
+            let l = &req["body"];
+            if let (Some(app), Some(chat)) = (shared.app.get(), l["chat"].as_str()) {
+                let _ = app.emit("live", json!({ "chat": chat, "text": l["text"].as_str() }));
+            }
+            let _ = tx.try_send(json!({ "done": true }));
+        }
+        // The other way: what is written here, until the phone hangs up or is unpaired.
+        Some("live.watch") => {
+            let (mut news, shared) = (shared.live.subscribe(), shared.clone());
+            tokio::spawn(async move {
+                loop {
+                    let line = match tokio::time::timeout(std::time::Duration::from_secs(20), news.recv()).await {
+                        Ok(Ok(v)) => v,
+                        // It fell behind: the next one has the whole text again.
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                        Ok(Err(_)) => break,
+                        Err(_) => json!({ "beat": true }),
+                    };
+                    if *shared.key.lock().await != key || tx.send(line).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         Some("chat") => {
             let target = shared.state.lock().await.server.as_ref().map(|s| (s.port, s.api_key.clone()));
             let Some((port, api_key)) = target else {
@@ -143,11 +169,16 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
                             // The phone sends itself only to a computer that says this, and only when it has something newer.
                             if let Some(end) = lines.last_mut().filter(|l| l["done"] == true) {
                                 end["phoneHas"] = json!(crate::mirror::version(&p));
+                                end["live"] = json!(true);
+                                end["usage"] = crate::phone::own_usage(&p);
                             }
                             took
                         }
                         _ => Ok(()),
                     });
+                    if op == "sync.push" && body["records"].as_array().is_some_and(|r| !r.is_empty()) {
+                        let _ = shared.app.get().map(|a| a.emit("news", ()));
+                    }
                     match files.and(mirrored) {
                         Ok(()) => lines,
                         Err(e) => vec![json!({ "error": e })],
@@ -280,6 +311,25 @@ fn how_it_ended(finish: &str, failed: Option<String>, no_limit: bool) -> (bool, 
     }
 }
 
+// The new text of one piece of a stream.
+fn tagged(delta: &Value, thinking: &mut bool) -> Option<String> {
+    let part = |k: &str| delta[k].as_str().filter(|t| !t.is_empty());
+    let mut out = String::new();
+    if let Some(t) = part("reasoning_content") {
+        if !std::mem::replace(thinking, true) {
+            out.push_str("<think>");
+        }
+        out.push_str(t);
+    }
+    if let Some(t) = part("content") {
+        if std::mem::replace(thinking, false) {
+            out.push_str("</think>");
+        }
+        out.push_str(t);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::sync::mpsc::Sender<Value>) {
     let _work = crate::updates::work();
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
@@ -299,9 +349,11 @@ pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::syn
     let mut calls: Vec<Value> = Vec::new();
     let mut usage = json!({});
     let mut finish = String::new();
-    let mut tps = json!(null);
+    let (mut tps, mut read_tps) = (json!(null), json!(null));
     // A stream that broke, or said "error" half way, used to look like a finished reply, so it stopped with no reason.
     let mut failed: Option<String> = None;
+    // A thought the engine took out of the text (gpt-oss) gets its tags back, so both apps split it as usual.
+    let mut thinking = false;
     let mut buf = String::new();
     let mut stream = res.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -324,6 +376,7 @@ pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::syn
             }
             if v["timings"]["predicted_per_second"].is_number() {
                 tps = v["timings"]["predicted_per_second"].clone();
+                read_tps = v["timings"]["prompt_per_second"].clone();
             }
             if v["usage"].is_object() {
                 usage = v["usage"].clone();
@@ -332,8 +385,8 @@ pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::syn
                 finish = f.to_string();
             }
             let delta = &v["choices"][0]["delta"];
-            if let Some(t) = delta["content"].as_str() {
-                content.push_str(t);
+            if let Some(t) = tagged(delta, &mut thinking) {
+                content.push_str(&t);
                 // The phone stopped listening (Stop or gone): dropping the stream stops llama-server.
                 if tx.send(json!({ "token": t })).await.is_err() {
                     return;
@@ -372,6 +425,7 @@ pub(crate) async fn chat(port: u16, api_key: String, body: Value, tx: tokio::syn
             "tokens_evaluated": usage["prompt_tokens"].as_u64().unwrap_or(0),
             "tokens_predicted": usage["completion_tokens"].as_u64().unwrap_or(0),
             "tps": tps,
+            "read_tps": read_tps,
             "broke": error.is_some(),
             // Without a token limit, "length" means the context is full.
             "context_full": out_of_room,
@@ -397,6 +451,29 @@ mod tests {
     fn store() -> std::sync::Mutex<crate::store::Store> {
         std::sync::Mutex::new(crate::store::Store::open(std::path::Path::new(":memory:"), [5u8; 32]).unwrap())
     }
+    #[test]
+    fn a_thought_taken_out_by_the_engine_gets_its_tags_back() {
+        let mut on = false;
+        let all: String = [json!({ "reasoning_content": "Hm" }), json!({ "reasoning_content": "m." }), json!({ "content": "Hi" }), json!({ "content": "!" }), json!({ "role": "assistant" })]
+            .iter()
+            .filter_map(|d| tagged(d, &mut on))
+            .collect();
+        assert_eq!(all, "<think>Hmm.</think>Hi!");
+    }
+    #[tokio::test]
+    async fn a_phone_that_listens_gets_what_is_written_here_until_it_is_unpaired() {
+        let key = [7u8; 32];
+        let shared = crate::tests::shared(key);
+        let ask = |id: &str| crypto::seal(&key, json!({ "id": id, "t": now_ms(), "op": "live.watch", "body": {} }).to_string().as_bytes());
+        let (_, _, mut rx) = answer(&shared, &ask("a")).await.unwrap();
+        shared.live.send(json!({ "chat": "c1", "text": "Hel" })).unwrap();
+        assert_eq!(rx.recv().await.unwrap(), json!({ "chat": "c1", "text": "Hel" }));
+        *shared.key.lock().await = [8u8; 32];
+        shared.live.send(json!({ "chat": "c1", "text": "Hello" })).unwrap();
+        assert!(rx.recv().await.is_none());
+        assert!(answer(&shared, &ask("b")).await.is_none());
+    }
+
     fn recs(n: usize) -> Value {
         json!({ "records": (0..n).map(|i| json!({ "table": "notes", "id": format!("n{i}"), "updated_at": 1, "deleted": 0, "data": { "title": "t" } })).collect::<Vec<_>>() })
     }
