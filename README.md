@@ -4,7 +4,13 @@ Private AI that runs on your own computer. Chat, make agents, and keep memories 
 
 **[monkai.chat](https://monkai.chat)** · [Download](https://monkai.chat/#download) · [Models](https://monkai.chat/models) · [Privacy](https://monkai.chat/privacy)
 
-![A chat in Monk AI on a computer: a weekend in Lisbon planned from a one-line question](docs/screens/chat.png)
+![A chat in Monk AI on a computer: a full answer to "help me get better at sleeping"](docs/screens/chat.png)
+
+The answer above is what Ministral 3 3B wrote on a laptop with no graphics card. The other chats, the memories and the hardware readings on this page are samples.
+
+## A quick look
+
+![A short recording: a chat, the Memory page, then Settings and the Hardware page](docs/screens/demo.gif)
 
 ## What it does
 
@@ -62,7 +68,7 @@ Agents can search the web, write notes and set reminders. The first time an agen
 
 ## Your data
 
-Chats, memories, notes and the files you add to a chat are kept encrypted on your computer, with the key in its secure key store. A paired phone keeps a copy in step, sealed with a key that only your two devices share. We never get any of it. Web search, model downloads, connectors and update checks do use the internet, and the Privacy page in the app lists the network calls.
+Chats, memories, notes and the files you add to a chat are kept encrypted on your computer, with the key in its secure key store. A paired phone keeps a copy in step, sealed with a key that only your two devices share. Away from home, that sealed data passes through our relay, which cannot read it and does not store it. Web search, model downloads, connectors and update checks do use the internet, and the Privacy page in the app lists the network calls.
 
 To remove everything, use Delete everything on the Privacy page. A paired phone sends its own chats back at its next sync, so remove them there too.
 
