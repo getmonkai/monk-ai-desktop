@@ -1,7 +1,8 @@
 # Builds the Monk AI desktop installers for Windows (Intel/AMD), Mac (Apple Silicon and Intel) and Linux,
 # checks that the bundled llama-server starts on each, and uploads the installers as run artifacts.
 # The Windows ARM installer is built on a Windows ARM PC and added to the Release by hand.
-# Nothing is signed yet: Windows shows SmartScreen and Macs need right-click, Open.
+# Macs: signed and checked by Apple once the APPLE_* secrets below exist; without them the build is unsigned, as before.
+# Windows is not signed (owner, 2026-12-31), so it shows SmartScreen.
 name: Desktop build
 # Runs on every push (public repos have free Actions minutes). A tag such as v0.1.0 also publishes a Release.
 on:
@@ -55,7 +56,46 @@ jobs:
             code=0; src-tauri/sherpa/bin/$p${{ runner.os == 'Windows' && '.exe' || '' }} --help > /dev/null 2>&1 || code=$?
             echo "$p exit $code"; [ $code -le 1 ]
           done
+      # Secrets: APPLE_CERTIFICATE (the Developer ID Application .p12, base64), APPLE_CERTIFICATE_PASSWORD, APPLE_API_ISSUER,
+      # APPLE_API_KEY (the key's id) and APPLE_API_KEY_P8 (the .p8 file's text). Tauri signs the app with them and sends it to Apple.
+      # It leaves the programs in Resources alone, and Apple refuses an app with an unsigned one inside, so they are signed here.
+      - name: Mac signing
+        if: runner.os == 'macOS'
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          KEY_ID: ${{ secrets.APPLE_API_KEY }}
+          KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ -z "$CERT" ]; then echo "No certificate: this build is not signed."; exit 0; fi
+          for v in CERT_PASSWORD ISSUER KEY_ID KEY_P8; do [ -n "${!v}" ] || { echo "$v is missing"; exit 1; }; done
+          chain="$RUNNER_TEMP/sign.keychain-db"; pass=$(uuidgen)
+          echo "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$pass" "$chain"
+          security set-keychain-settings -lut 7200 "$chain"
+          security unlock-keychain -p "$pass" "$chain"
+          security import "$RUNNER_TEMP/cert.p12" -k "$chain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$chain" > /dev/null
+          security list-keychains -d user -s "$chain" login.keychain-db
+          rm "$RUNNER_TEMP/cert.p12"
+          who=$(security find-identity -v -p codesigning "$chain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1)
+          [ -n "$who" ] || { echo "The certificate is not a Developer ID Application one"; exit 1; }
+          find src-tauri/llama src-tauri/sherpa -type f -print0 | while IFS= read -r -d '' f; do
+            if file -b "$f" | grep -q Mach-O; then codesign --force --options runtime --timestamp --keychain "$chain" --sign "$who" "$f"; fi
+          done
+          # Signed programs load only libraries signed the same way, so check them all again.
+          src-tauri/llama/llama-server --version
+          for p in sherpa-onnx-offline sherpa-onnx-offline-tts; do code=0; src-tauri/sherpa/bin/$p --help > /dev/null 2>&1 || code=$?; echo "$p exit $code"; [ $code -le 1 ]; done
+          key="$RUNNER_TEMP/AuthKey_$KEY_ID.p8"; printf '%s' "$KEY_P8" > "$key"
+          { echo "APPLE_SIGNING_IDENTITY=$who"; echo "APPLE_API_ISSUER=$ISSUER"; echo "APPLE_API_KEY=$KEY_ID"; echo "APPLE_API_KEY_PATH=$key"; } >> "$GITHUB_ENV"
       - run: npx tauri build --target ${{ matrix.target }}
+      - name: A signed Mac app opens without a warning
+        if: runner.os == 'macOS'
+        run: |
+          [ -n "$APPLE_SIGNING_IDENTITY" ] || exit 0
+          app="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Monk AI.app"
+          codesign --verify --deep --strict "$app" && xcrun stapler validate "$app" && spctl --assess --type execute --verbose "$app"
       # What an installed Mac app updates itself with. Updates are signed by hand (scripts/latest.mjs), so the key is not on GitHub.
       - name: Pack the Mac app
         if: runner.os == 'macOS'
