@@ -287,6 +287,14 @@ impl Agent {
                 self.db().folders(&j.id, &all)?;
                 return read(folder::list(&p)?);
             }
+            // Nothing to undo: an empty folder changes no file.
+            "files.folder" => {
+                if p.exists() {
+                    return Err("That is there already.".into());
+                }
+                std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+                return read("Made the folder.".into());
+            }
             "files.list" => return read(folder::list(&p)?),
             "files.search" => return read(folder::search(&p, t("query"))?),
             "files.read" => return read(folder::read(&p, n("from", 1), n("lines", 200).min(400))?),
@@ -563,5 +571,10 @@ mod tests {
         assert!(a.db().job(&j.id).unwrap().folders.is_empty());
         assert!(a.answer(s.id, true, "").unwrap().result.contains("list.txt"));
         assert!(a.act(&j.id, "files.read", &json!({ "path": "list.txt" }), "").unwrap().result.contains("milk"));
+        assert_eq!(a.act(&j.id, "files.folder", &json!({ "path": "../out" }), "").unwrap().state, "failed");
+        let s = a.act(&j.id, "files.folder", &json!({ "path": "new" }), "").unwrap();
+        assert!(s.state == "waiting" && !dir.join("new").exists());
+        a.answer(s.id, true, "").unwrap();
+        assert!(dir.join("new").is_dir());
     }
 }
