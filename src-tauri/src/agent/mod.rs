@@ -11,6 +11,8 @@ pub mod ops;
 pub mod site;
 #[cfg(windows)]
 pub mod space;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod ways;
 
 use std::collections::HashSet;

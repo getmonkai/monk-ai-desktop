@@ -58,8 +58,16 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Power", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_Xps", "Win32_System_Com",
     "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_StationsAndDesktops", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 # Pictures of a window (agent/apps.rs).
 png = "0.18"
+
+# Programs on a private X server (agent/linux.rs): the accessibility tree over D-Bus, and X itself for keys and pictures.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+x11rb = { version = "0.13", features = ["res", "xtest"] }
+zbus = "5"
 
 [profile.release]
 codegen-units = 1
