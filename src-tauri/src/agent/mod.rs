@@ -9,6 +9,8 @@ pub mod gate;
 pub mod mcp;
 pub mod ops;
 pub mod site;
+#[cfg(windows)]
+pub mod space;
 pub mod ways;
 
 use std::collections::HashSet;
@@ -40,6 +42,12 @@ pub trait Hands: Send + Sync {
     // Fills in name and kind of the thing meant, and returns the program and title of its window.
     fn facts(&self, action: &str, args: &mut Value) -> Result<Option<(String, String)>, String>;
     fn host(&self) -> String;
+    // What the user closed to jobs, so a redirect cannot lead there.
+    fn closed(&self, _closed: &[String]) {}
+    // A job is over: its programs close. Says what could not be closed.
+    fn done(&self) -> String {
+        String::new()
+    }
     // Must check again that the thing is still the one in args, because a yes can take a while.
     fn go(&self, action: &str, args: &Value, folder: Option<&Path>, stop: &dyn Fn() -> bool) -> Result<Did, String>;
     // The tool servers the user added (MCP): list, add, remove, switch on or off, and their tools.
@@ -120,7 +128,8 @@ impl Agent {
     }
 
     pub fn finish(&self, id: &str, ok: bool, answer: &str) -> Result<(), String> {
-        self.db().finish(id, if ok { "done" } else { "failed" }, &cut(answer), (self.now)())?;
+        let left = self.hands.done();
+        self.db().finish(id, if ok { "done" } else { "failed" }, &cut(&format!("{answer}{left}")), (self.now)())?;
         (self.tell)(id);
         Ok(())
     }
@@ -185,6 +194,7 @@ impl Agent {
             return Err("Looking at the screen is switched off.".into());
         }
         let closed = self.db().closed()?;
+        self.hands.closed(&closed);
         let host = self.hands.host();
         Ok(gate::need(action, args, folder.as_deref(), app.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), &Seen { sources: &j.sources, changed: j.changed, host: &host, blocked: &closed }))
     }
@@ -292,7 +302,7 @@ pub fn open(app: &tauri::AppHandle, dir: &Path, key: &crate::crypto::Key, vault:
             Db::open(&file, key)?
         }
     };
-    let ways = ways::Ways { mcp: mcp::Mcp::new(dir.into(), Box::new(vault)), site: site::Site::new(app.clone()) };
+    let ways = ways::Ways { mcp: mcp::Mcp::new(dir.into(), Box::new(vault)), site: site::Site::new(app.clone(), dir.into()) };
     let app = app.clone();
     Ok(Agent::new(db, Box::new(ways), Box::new(move |id| drop(app.emit("jobs", id))), crate::now_ms))
 }

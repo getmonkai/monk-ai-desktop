@@ -1,6 +1,6 @@
 // Programs through the system list of windows, buttons and fields (UI Automation). Nothing here is about one certain program.
 #[cfg(windows)]
-pub use win::{facts, go};
+pub use super::space::{close, facts, go};
 
 #[cfg(not(windows))]
 const ONLY: &str = "Monk AI can use other programs on Windows only for now.";
@@ -12,9 +12,13 @@ pub fn facts(_action: &str, _args: &mut serde_json::Value) -> Result<Option<(Str
 pub fn go(_action: &str, _args: &serde_json::Value, _stop: &dyn Fn() -> bool) -> Result<super::Did, String> {
     Err(ONLY.into())
 }
+#[cfg(not(windows))]
+pub fn close() -> Vec<String> {
+    vec![]
+}
 
 #[cfg(windows)]
-mod win {
+pub(super) mod win {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
@@ -29,14 +33,13 @@ mod win {
     use uiautomation::{UIAutomation, UIElement};
     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-    use windows_sys::Win32::Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject};
+    use windows_sys::Win32::Graphics::Gdi::{ScreenToClient, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject};
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
     use windows_sys::Win32::Storage::Xps::PrintWindow;
     use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
     use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     use super::super::{Did, gate};
@@ -134,7 +137,8 @@ mod win {
             let apps = installed(c)?;
             let app = resolve(args["app"].as_str().unwrap_or(""), &apps)?;
             args["name"] = json!(app.name);
-            args["target"] = json!(app.target);
+            args["file"] = json!(app.file);
+            args["line"] = json!(app.line);
             return Ok((app.exe.clone(), app.name.clone()));
         }
         let w = window(c, num(args, "window")?)?;
@@ -158,9 +162,6 @@ mod win {
 
     // ---- Windows
 
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain([0]).collect()
-    }
     fn hw(h: isize) -> HWND {
         h as *mut c_void
     }
@@ -241,7 +242,7 @@ mod win {
     }
 
     // The program a window belongs to, and its process. None: a Store app whose own window is not there right now.
-    fn program(h: isize) -> Option<(String, u32)> {
+    pub fn program(h: isize) -> Option<(String, u32)> {
         let pid = pid_of(h);
         // A console window shows whatever runs in it, which makes it a terminal whatever the program is called.
         if ["ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"].contains(&text_of(h, true).as_str()) {
@@ -313,7 +314,25 @@ mod win {
                 out.push(format!("{h}, {exe}, {}", tidy(&title, 120)));
             }
         }
-        Ok(Did { text: if out.is_empty() { "No windows are open.".into() } else { out.join("\n") }, ..Default::default() })
+        Ok(Did { text: if out.is_empty() { "Jobs have no programs open yet. Open one with app.open.".into() } else { out.join("\n") }, outside: !out.is_empty(), ..Default::default() })
+    }
+
+    // What the user can see right now. Called on the user's side.
+    pub fn on_screen() -> Vec<isize> {
+        top_windows().into_iter().filter(|&h| shown(h)).collect()
+    }
+
+    // Asks each window to close, and names those that stay.
+    pub fn close_all() -> Res<Vec<String>> {
+        let open = || top_windows().into_iter().filter(|&h| listed(h)).collect::<Vec<_>>();
+        for h in open() {
+            unsafe { PostMessageW(hw(h), WM_CLOSE, 0, 0) };
+        }
+        let end = Instant::now() + Duration::from_secs(4);
+        while !open().is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(open().into_iter().map(|h| tidy(&text_of(h, false), 80)).collect())
     }
 
     // ---- Opening programs
@@ -322,11 +341,13 @@ mod win {
     pub(super) struct App {
         pub name: String,
         pub exe: String,
-        pub target: String,
+        // The program file and what its shortcut adds. Empty for one that Windows only opens on the user's screen.
+        pub file: String,
+        pub line: String,
     }
 
     // A fixed script: nothing the model wrote goes near a shell.
-    const FIND_APPS: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$s=New-Object -ComObject WScript.Shell;$a=@(Get-StartApps|%{@{n=$_.Name;id=$_.AppID}});$l=@(foreach($d in [Environment]::GetFolderPath('CommonStartMenu'),[Environment]::GetFolderPath('StartMenu')){Get-ChildItem -LiteralPath $d -Recurse -Filter *.lnk -ErrorAction SilentlyContinue|%{@{n=$_.BaseName;p=$_.FullName;t=$s.CreateShortcut($_.FullName).TargetPath}}});ConvertTo-Json -Compress -Depth 3 @{a=$a;l=$l}";
+    const FIND_APPS: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$s=New-Object -ComObject WScript.Shell;$a=@(Get-StartApps|%{@{n=$_.Name;id=$_.AppID}});$l=@(foreach($d in [Environment]::GetFolderPath('CommonStartMenu'),[Environment]::GetFolderPath('StartMenu')){Get-ChildItem -LiteralPath $d -Recurse -Filter *.lnk -ErrorAction SilentlyContinue|%{@{n=$_.BaseName;p=$_.FullName;t=($k=$s.CreateShortcut($_.FullName)).TargetPath;g=$k.Arguments}}});$p=@(Get-AppxPackage|%{$k=$_;try{[xml]$m=Get-Content -LiteralPath \"$($k.InstallLocation)\\AppxManifest.xml\" -Raw -ErrorAction Stop;foreach($x in $m.Package.Applications.Application){if($x.EntryPoint -eq 'Windows.FullTrustApplication' -or $x.RuntimeBehavior -in 'win32App','packagedClassicApp'){@{i=\"$($k.PackageFamilyName)!$($x.Id)\";e=\"$($k.InstallLocation)\\$($x.Executable)\"}}}}catch{}});ConvertTo-Json -Compress -Depth 3 @{a=$a;l=$l;p=$p}";
 
     fn installed(c: &Call) -> Res<Vec<App>> {
         use std::os::windows::process::CommandExt;
@@ -360,7 +381,7 @@ mod win {
     fn apps_from(v: &Value) -> Vec<App> {
         let s = |x: &Value, k: &str| x[k].as_str().unwrap_or("").to_string();
         let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
-        let links = list("l");
+        let (links, packed) = (list("l"), list("p"));
         let mut apps: Vec<App> = Vec::new();
         for a in list("a") {
             let (name, id) = (s(&a, "n"), s(&a, "id"));
@@ -369,16 +390,35 @@ mod win {
                 continue;
             }
             let link = links.iter().find(|l| s(l, "n").eq_ignore_ascii_case(&name));
-            let exe = exe_name(&name, &id, &link.map(|l| s(l, "t")).unwrap_or_default());
-            apps.push(App { name, exe, target: format!("shell:AppsFolder\\{id}") });
+            // A packaged program that is a classic one inside says so in its manifest; the others need the user's desktop.
+            let (file, line) = match (packed.iter().find(|p| s(p, "i").eq_ignore_ascii_case(&id)), link) {
+                (Some(p), _) => (s(p, "e"), String::new()),
+                (_, Some(l)) => (s(l, "t"), s(l, "g")),
+                _ => (at_folder(&id), String::new()),
+            };
+            apps.push(App { exe: exe_name(&name, &id, &file), name, file: only_exe(file), line });
         }
         for l in &links {
-            let (name, path, to) = (s(l, "n"), s(l, "p"), s(l, "t"));
+            let (name, to) = (s(l, "n"), s(l, "t"));
             if to.to_lowercase().ends_with(".exe") && !apps.iter().any(|a| a.name.eq_ignore_ascii_case(&name)) {
-                apps.push(App { exe: exe_name(&name, "", &to), name, target: path });
+                apps.push(App { exe: exe_name(&name, "", &to), name, file: to, line: s(l, "g") });
             }
         }
         apps
+    }
+
+    fn only_exe(file: String) -> String {
+        if file.to_lowercase().ends_with(".exe") { file } else { String::new() }
+    }
+    // Windows names some programs by a known folder.
+    fn at_folder(id: &str) -> String {
+        let known = [("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}", "SystemRoot", "\\System32"), ("{F38BF404-1D43-42F2-9305-67DE0B28FC23}", "SystemRoot", ""), ("{6D809377-6AF0-444B-8957-A3773F02200E}", "ProgramW6432", ""), ("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}", "ProgramFiles(x86)", "")];
+        for (guid, var, more) in known {
+            if let Some(rest) = id.get(..guid.len()).filter(|g| g.eq_ignore_ascii_case(guid)).map(|_| &id[guid.len()..]) {
+                return std::env::var(var).map(|v| format!("{v}{more}{rest}")).unwrap_or_default();
+            }
+        }
+        if id.get(1..3) == Some(":\\") { id.into() } else { String::new() }
     }
 
     // The program's file name, so the gate knows a terminal or a security window under any other name.
@@ -433,35 +473,43 @@ mod win {
     }
 
     fn open(c: &Call, args: &Value) -> Res<Did> {
-        let (name, target) = (args["name"].as_str().unwrap_or(""), args["target"].as_str().unwrap_or(""));
-        if name.is_empty() || !(target.starts_with("shell:AppsFolder\\") || target.to_lowercase().ends_with(".lnk")) {
+        let t = |k: &str| args[k].as_str().unwrap_or("");
+        let (name, file, line) = (t("name"), t("file"), t("line"));
+        if name.is_empty() || !file.to_lowercase().ends_with(".exe") {
             return Err("That program was not found.".into());
         }
         let before: Vec<isize> = top_windows().into_iter().filter(|&h| listed(h)).collect();
-        c.act()?;
-        let (verb, file) = (wide("open"), wide(target));
-        if unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) } as isize <= 32 {
-            return Err(format!("{name} could not be started."));
-        }
         let want = name.to_lowercase();
         let stem = |s: &str| s.to_lowercase().trim_end_matches(".exe").to_string();
-        let exe = exe_name(name, target.trim_start_matches("shell:AppsFolder\\"), "");
+        let exe = exe_name(name, "", file);
         let like = |h: isize| {
             let t = text_of(h, false).to_lowercase();
             let p = program(h).map(|p| stem(&p.0)).unwrap_or_default();
             t.contains(&want) || (!p.is_empty() && (p == stem(&exe) || want.replace(' ', "").contains(&p)))
         };
+        let open = before.iter().copied().find(|&h| like(h));
+        if open.is_none() {
+            use std::os::windows::process::CommandExt;
+            c.act()?;
+            let none = std::process::Stdio::null;
+            // It starts on the desktop this runs on. One that wants an administrator does not start, so no such question shows up.
+            let mut p = std::process::Command::new(file);
+            p.raw_arg(line).stdin(none()).stdout(none()).stderr(none());
+            if let Some(d) = std::path::Path::new(file).parent().filter(|_| !file.contains("\\WindowsApps\\")) {
+                p.current_dir(d);
+            }
+            p.spawn().map_err(|e| if e.raw_os_error() == Some(740) { format!("{name} needs an administrator, so jobs do not use it.") } else { format!("{name} could not be started.") })?;
+        }
         let start = Instant::now();
-        let mut found = None;
+        let mut found = open;
         let mut new: Vec<isize> = Vec::new();
         while found.is_none() && start.elapsed() < Duration::from_secs(8) {
             c.sleep(200)?;
             new = top_windows().into_iter().filter(|&h| listed(h) && !before.contains(&h)).collect();
             found = new.iter().copied().find(|&h| like(h));
         }
-        // Already open, or a window under a name of its own.
-        let open = found.is_none().then(|| before.iter().copied().find(|&h| like(h))).flatten();
-        let found = found.or(open).or_else(|| new.first().copied());
+        // Or a window under a name of its own.
+        let found = found.or_else(|| new.first().copied());
         let Some(h) = found else { return Ok(Did { text: format!("{name} was started, but no window showed up yet. Use apps.list."), ..Default::default() }) };
         let (title, exe) = (text_of(h, false), program(h).map_or_else(|| exe.clone(), |p| p.0));
         if gate::closed_app(&exe, &title, &[]).is_some() {
@@ -810,88 +858,67 @@ mod win {
 
     // ---- Typing and keys
 
-    // One key going down or up.
-    fn key_event(vk: u16, scan: u16, flags: u32) -> INPUT {
-        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+    // Messages to the field itself. Real key presses and the real mouse belong to the user and are never used (owner, 2027-01-01):
+    // from here they would land in whatever the user is doing.
+    fn post(h: isize, msg: u32, w: usize, l: isize) -> Res<()> {
+        if unsafe { PostMessageW(hw(h), msg, w, l) } != 0 { Ok(()) } else { Err("The program did not take that.".into()) }
     }
-    fn send(events: &[INPUT]) -> Res<()> {
-        let n = unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) };
-        if n as usize == events.len() { Ok(()) } else { Err("Windows did not take the keys.".into()) }
+    // Waits until the program has worked through what it was sent.
+    fn drained(h: isize) -> Res<()> {
+        let mut r = 0;
+        if unsafe { SendMessageTimeoutW(hw(h), WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 3000, &mut r) } != 0 { Ok(()) } else { Err("The program is not answering.".into()) }
     }
-    fn tap(vk: u16, ctrl: bool, extended: bool) -> Vec<INPUT> {
-        let x = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
-        let mut v = vec![key_event(vk, 0, x), key_event(vk, 0, x | KEYEVENTF_KEYUP)];
-        if ctrl {
-            v.insert(0, key_event(VK_CONTROL, 0, 0));
-            v.push(key_event(VK_CONTROL, 0, KEYEVENTF_KEYUP));
-        }
-        v
-    }
-    // A character as itself, whatever the keyboard layout. A line break is the Enter key.
-    fn letter(ch: char) -> Vec<INPUT> {
-        if ch == '\n' {
-            return tap(VK_RETURN, false, false);
-        }
-        ch.encode_utf16(&mut [0; 2]).iter().flat_map(|&u| [key_event(0, u, KEYEVENTF_UNICODE), key_event(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]).collect()
-    }
-
-    fn front() -> isize {
-        unsafe { GetForegroundWindow() as isize }
-    }
-
-    pub(super) fn bring_forward(c: &Call, h: isize) -> Res<()> {
-        c.check()?;
-        unsafe {
-            if IsIconic(hw(h)) != 0 {
-                ShowWindow(hw(h), SW_RESTORE);
-            }
-            if front() != h {
-                let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(hw(front()), null_mut()));
-                let joined = them != 0 && them != me && AttachThreadInput(me, them, 1) != 0;
-                SetForegroundWindow(hw(h));
-                if joined {
-                    AttachThreadInput(me, them, 0);
-                }
-            }
-        }
-        for _ in 0..10 {
-            if front() == h {
-                return Ok(());
-            }
-            c.sleep(50)?;
-        }
-        Err("Monk AI could not bring that window to the front, so nothing was sent. Click it once, then try again.".into())
-    }
-
-    // Keys go to whatever has the keyboard, so both the window and the element are checked before every single one.
-    pub(super) fn send_checked(c: &Call, w: &Win, target: &[i32], combo: bool, keys: &[Vec<INPUT>]) -> Res<()> {
-        let a = auto()?;
-        let walker = a.get_raw_view_walker().map_err(|_| "Monk AI could not check where the keys would go.".to_string())?;
-        let aimed = || -> bool {
-            let Ok(mut f) = a.get_focused_element() else { return false };
-            if password(&f) {
-                return false;
-            }
-            // A drop-down keeps the keyboard in a box inside itself.
-            for _ in 0..if combo { 3 } else { 1 } {
-                if f.get_runtime_id().is_ok_and(|r| r == target) {
-                    return true;
-                }
-                let Ok(up) = walker.get_parent(&f) else { return false };
-                f = up;
-            }
-            false
+    fn tap(h: isize, vk: u16, ctrl: bool, extended: bool) -> Res<()> {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as isize;
+        let l = 1 | scan << 16 | if extended { 1 << 24 } else { 0 };
+        let keys = || {
+            post(h, WM_KEYDOWN, vk as usize, l)?;
+            post(h, WM_KEYUP, vk as usize, l | 0xC000_0000)?;
+            drained(h)
         };
-        for (i, k) in keys.iter().enumerate() {
-            c.check()?;
-            if front() != w.h || !aimed() || front() != w.h {
-                return Err(if i == 0 { "Nothing was typed: that field does not have the keyboard.".into() } else { format!("Typing stopped after {i} characters, because the keyboard moved somewhere else.") });
-            }
-            c.act()?;
-            send(k)?;
-            std::thread::sleep(Duration::from_millis(3));
+        if !ctrl {
+            return keys();
         }
-        Ok(())
+        // The program asks its own keyboard state whether Ctrl is down; that state is shared for a moment.
+        unsafe {
+            let (me, them) = (GetCurrentThreadId(), GetWindowThreadProcessId(hw(h), null_mut()));
+            if AttachThreadInput(me, them, 1) == 0 {
+                return Err("The program did not take that key.".into());
+            }
+            let mut was = [0u8; 256];
+            GetKeyboardState(was.as_mut_ptr());
+            let mut now = was;
+            now[VK_CONTROL as usize] = 0x80;
+            SetKeyboardState(now.as_ptr());
+            let r = keys();
+            SetKeyboardState(was.as_ptr());
+            AttachThreadInput(me, them, 0);
+            r
+        }
+    }
+    fn letters(c: &Call, h: isize, text: &str) -> Res<()> {
+        for (i, ch) in text.chars().enumerate() {
+            c.act()?;
+            for u in (if ch == '\n' { '\r' } else { ch }).encode_utf16(&mut [0; 2]) {
+                post(h, WM_CHAR, *u as usize, 1)?;
+            }
+            if i % 50 == 49 {
+                drained(h)?;
+            }
+        }
+        drained(h)
+    }
+    // The part of the window that has its keyboard, which on this desktop is nobody else's.
+    fn keyboard(w: &Win) -> isize {
+        unsafe {
+            let mut g: GUITHREADINFO = zeroed();
+            g.cbSize = size_of::<GUITHREADINFO>() as u32;
+            let ok = GetGUIThreadInfo(GetWindowThreadProcessId(hw(w.h), null_mut()), &mut g) != 0;
+            if ok && !g.hwndFocus.is_null() { g.hwndFocus as isize } else { w.h }
+        }
+    }
+    fn secret(h: isize) -> Res<bool> {
+        Ok(auto()?.element_from_handle(Handle::from(h)).is_ok_and(|e| password(&e)))
     }
 
     // A field counts as one line unless it can be shown to hold more.
@@ -943,15 +970,18 @@ mod win {
             if text.chars().count() > KEYS_MAX {
                 return Err(format!("This field takes at most {KEYS_MAX} characters at a time."));
             }
-            bring_forward(c, w.h)?;
             el.set_focus().map_err(|_| "Nothing was typed: that field would not take the keyboard.")?;
             c.sleep(100)?;
-            let mut keys = vec![if add { tap(VK_END, true, true) } else { tap(b'A' as u16, true, false) }];
-            if !add && text.is_empty() {
-                keys.push(tap(VK_DELETE, false, true));
+            let own: isize = el.get_native_window_handle().map(Into::into).unwrap_or(0);
+            let h = if own != 0 { own } else { keyboard(&w) };
+            if secret(h)? {
+                return Err("Password boxes are closed to jobs.".into());
             }
-            keys.extend(text.chars().map(letter));
-            send_checked(c, &w, &p.rid, p.kind == "combobox", &keys)?;
+            tap(h, if add { VK_END } else { b'A' as u16 }, true, add)?;
+            if !add && text.is_empty() {
+                tap(h, VK_DELETE, false, true)?;
+            }
+            letters(c, h, &text)?;
         }
         c.sleep(250)?;
         done(match read() {
@@ -973,7 +1003,8 @@ mod win {
         ("left", VK_LEFT, true), ("right", VK_RIGHT, true), ("up", VK_UP, true), ("down", VK_DOWN, true),
         ("page up", VK_PRIOR, true), ("page down", VK_NEXT, true), ("home", VK_HOME, true), ("end", VK_END, true), ("delete", VK_DELETE, true),
     ];
-    const WITH_CTRL: [&str; 8] = ["ctrl+s", "ctrl+c", "ctrl+v", "ctrl+z", "ctrl+a", "ctrl+f", "ctrl+n", "ctrl+o"];
+    // No copy and paste: the clipboard is the user's.
+    const WITH_CTRL: [&str; 6] = ["ctrl+s", "ctrl+z", "ctrl+a", "ctrl+f", "ctrl+n", "ctrl+o"];
 
     pub(super) fn parse_key(s: &str) -> Res<Key> {
         let s: String = s.to_lowercase().chars().filter(|c| !c.is_whitespace() && *c != '_' && *c != '-').collect();
@@ -995,15 +1026,12 @@ mod win {
         let w = open_window(c, args)?;
         let k = parse_key(args["key"].as_str().unwrap_or(""))?;
         let old = before(c, &w)?;
-        bring_forward(c, w.h)?;
-        c.sleep(100)?;
-        let a = auto()?;
-        let mine = a.get_focused_element().is_ok_and(|f| f.get_process_id().is_ok_and(|p| p == w.pid || p == w.app_pid) && !password(&f));
-        if front() != w.h || !mine {
-            return Err("Nothing was sent: the keyboard is not in that window, or it is in a password box.".into());
+        let h = keyboard(&w);
+        if secret(h)? {
+            return Err("Password boxes are closed to jobs.".into());
         }
         c.act()?;
-        send(&tap(k.vk, k.ctrl, k.extended))?;
+        tap(h, k.vk, k.ctrl, k.extended)?;
         done(changes(c, &w, &old)?)
     }
 
@@ -1094,19 +1122,13 @@ mod win {
         done(json!({ "file": path, "width": nw, "height": nh, "scale": s }).to_string())
     }
 
-    fn cursor() -> (i32, i32) {
-        let mut p = POINT { x: 0, y: 0 };
-        unsafe { GetCursorPos(&mut p) };
-        (p.x, p.y)
-    }
-
     fn click(c: &Call, args: &Value) -> Res<Did> {
         let w = open_window(c, args)?;
         let (x, y) = (num(args, "x")?, num(args, "y")?);
         let seen = lock(&PICTURES).get(&w.h).copied();
         let Some((pw, ph, s)) = seen else { return Err("Take a picture of the window first.".into()) };
-        bring_forward(c, w.h)?;
-        c.sleep(200)?;
+        unsafe { SetWindowPos(hw(w.h), HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        c.sleep(100)?;
         let old = before(c, &w)?;
         let r = rect(w.h)?;
         if (r.right - r.left, r.bottom - r.top) != (pw, ph) {
@@ -1116,40 +1138,21 @@ mod win {
         if x < 0 || y < 0 || at.0 >= r.right || at.1 >= r.bottom {
             return Err("That point is outside the picture.".into());
         }
-        let was = cursor();
-        c.sleep(150)?;
-        let moved = || "Your mouse moved, so Monk AI did not go on. Check the window before trying again.".to_string();
-        if cursor() != was {
-            return Err(moved());
-        }
-        unsafe { SetCursorPos(at.0, at.1) };
-        c.sleep(60)?;
-        if cursor() != at {
-            return Err(moved());
-        }
         let under = unsafe { WindowFromPoint(POINT { x: at.0, y: at.1 }) } as isize;
         let top = root(under, GA_ROOT);
-        if front() != w.h || pid_of(top) != w.pid || !(top == w.h || popups(&w).any(|p| p == top)) {
-            unsafe { SetCursorPos(was.0, was.1) };
+        if pid_of(top) != w.pid || !(top == w.h || popups(&w).any(|p| p == top)) {
             return Err("Another window is in the way at that point, so nothing was clicked.".into());
         }
         if auto()?.element_from_point(uiautomation::types::Point::new(at.0, at.1)).is_ok_and(|e| password(&e)) {
-            unsafe { SetCursorPos(was.0, was.1) };
             return Err("Password boxes are closed to jobs.".into());
         }
-        // Left-handed setups swap the buttons.
-        let (down, up) = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 { (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP) } else { (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP) };
-        let button = |f| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: f, time: 0, dwExtraInfo: 0 } } };
+        let mut p = POINT { x: at.0, y: at.1 };
+        unsafe { ScreenToClient(hw(under), &mut p) };
+        let l = ((p.y as u16 as u32) << 16 | p.x as u16 as u32) as isize;
         c.act()?;
-        if cursor() != at {
-            return Err(moved());
-        }
-        send(&[button(down), button(up)])?;
-        c.sleep(80)?;
-        if cursor() != at {
-            return Err("Your mouse moved during the click. Check the window before going on.".into());
-        }
-        unsafe { SetCursorPos(was.0, was.1) };
+        post(under, WM_MOUSEMOVE, 0, l)?;
+        post(under, WM_LBUTTONDOWN, 1, l)?;
+        post(under, WM_LBUTTONUP, 0, l)?;
         done(changes(c, &w, &old)?)
     }
 
@@ -1158,7 +1161,7 @@ mod win {
         use super::*;
 
         fn app(name: &str) -> App {
-            App { name: name.into(), exe: format!("{name}.exe"), target: name.into() }
+            App { name: name.into(), exe: format!("{name}.exe"), file: format!("C:\\{name}.exe"), line: String::new() }
         }
 
         #[test]
@@ -1194,7 +1197,7 @@ mod win {
             for a in &apps[..5] {
                 assert!(gate::closed_app(&a.exe, &a.name, &[]).is_some(), "{}", a.name);
             }
-            assert_eq!(apps[6].target, "C:\\m\\Paint.lnk");
+            assert_eq!((apps[5].file.as_str(), apps[6].file.as_str()), ("", "C:\\x\\mspaint.exe"));
         }
 
         #[test]
@@ -1227,139 +1230,6 @@ mod win {
             assert!(r.unwrap_err().contains("already sent"));
             let r: Res<()> = run(&|| true, 30, |c| c.sleep(500));
             assert_eq!(r.unwrap_err(), "Stopped.");
-        }
-
-        // ---- Real programs, started here. Run with: cargo test agent::apps -- --ignored --test-threads=1
-
-        const NO: &dyn Fn() -> bool = &|| false;
-
-        fn titled(title: &str) -> Option<isize> {
-            top_windows().into_iter().find(|&h| listed(h) && text_of(h, false) == title)
-        }
-
-        // Starts a program through app.open, and ends only that process again, also when the test fails.
-        struct Started {
-            h: isize,
-            pid: u32,
-        }
-        impl Started {
-            fn new(name: &str) -> Started {
-                assert!(titled(name).is_none(), "{name} is already open. Close it first: this test only touches what it starts.");
-                let mut args = json!({ "app": name });
-                let app = facts("app.open", &mut args).unwrap().unwrap();
-                println!("facts: {app:?} {args}");
-                println!("{}", go("app.open", &args, NO).unwrap().text);
-                std::thread::sleep(Duration::from_millis(1500));
-                let h = titled(name).expect("no window");
-                Started { h, pid: program(h).unwrap().1 }
-            }
-        }
-        impl Drop for Started {
-            fn drop(&mut self) {
-                let _ = std::process::Command::new("taskkill").args(["/F", "/PID", &self.pid.to_string()]).output();
-            }
-        }
-
-        fn looked(h: isize) -> String {
-            let t = go("app.look", &json!({ "window": h }), NO).unwrap().text;
-            println!("{t}");
-            t
-        }
-        // The number in front of the line that ends like this.
-        fn nth(look: &str, end: &str) -> i64 {
-            look.lines().find(|l| l.split_once(' ').is_some_and(|(_, rest)| rest == end)).unwrap_or_else(|| panic!("no {end}")).split(' ').next().unwrap().parse().unwrap()
-        }
-        fn act(action: &str, mut args: Value) -> Res<String> {
-            facts(action, &mut args)?;
-            let d = go(action, &args, NO)?;
-            println!("{action} {args}\n{}", d.text);
-            Ok(d.text)
-        }
-
-        #[test]
-        #[ignore]
-        fn calculator_adds_and_is_pictured_and_clicked() {
-            let calc = Started::new("Calculator");
-            let mut args = json!({ "window": calc.h });
-            let app = facts("app.look", &mut args).unwrap().unwrap();
-            println!("{app:?}");
-            assert!(!app.0.eq_ignore_ascii_case("ApplicationFrameHost.exe"));
-            let seen = looked(calc.h);
-            for b in ["Clear", "Four", "Seven", "Plus", "Three", "Eight", "Equals"] {
-                let name = if b == "Clear" && !seen.contains("\"Clear\"") { "Clear entry" } else { b };
-                act("app.press", json!({ "window": calc.h, "n": nth(&seen, &format!("button \"{name}\"")) })).unwrap();
-            }
-            assert!(looked(calc.h).contains("Display is 85"));
-            assert!(list().unwrap().text.contains("Calculator"));
-
-            let pic: Value = serde_json::from_str(&act("app.picture", json!({ "window": calc.h })).unwrap()).unwrap();
-            let file = pic["file"].as_str().unwrap();
-            let bytes = std::fs::read(file).unwrap();
-            assert!(bytes.starts_with(b"\x89PNG") && pic["width"].as_u64().unwrap() <= 1280);
-
-            // Click "One" where the list of elements says it is, translated into picture pixels.
-            let h = calc.h;
-            let (x, y) = run(NO, 20, move |c| {
-                let w = window(c, h as i64)?;
-                let p = snapshot(c, &w, None)?.into_iter().find(|p| p.name == "One").ok_or("no One")?;
-                let b = p.el.get_bounding_rectangle().map_err(|e| e.to_string())?;
-                let (r, s) = (rect(h)?, pic["scale"].as_f64().unwrap());
-                Ok(((((b.get_left() + b.get_right()) / 2 - r.left) as f64 * s) as i64, (((b.get_top() + b.get_bottom()) / 2 - r.top) as f64 * s) as i64))
-            })
-            .unwrap();
-            let said = act("app.click", json!({ "window": calc.h, "x": x, "y": y }));
-            println!("click: {said:?}");
-            assert!(said.unwrap().contains("Display is 1"));
-        }
-
-        #[test]
-        #[ignore]
-        fn typing_goes_only_where_it_was_meant() {
-            let map = Started::new("Character Map");
-            let seen = looked(map.h);
-            let view = nth(&seen, "checkbox \"Advanced view\" (off)");
-            assert!(act("app.press", json!({ "window": map.h, "n": view })).unwrap().contains("\"Advanced view\" (on)"));
-            assert!(act("app.press", json!({ "window": map.h, "n": view })).unwrap().contains("\"Advanced view\" (off)"));
-            let seen = looked(map.h);
-            let line = seen.lines().find(|l| l.contains("field \"Characters to copy")).expect("no field");
-            let n: i64 = line.split(' ').next().unwrap().parse().unwrap();
-            assert!(act("app.type", json!({ "window": map.h, "n": n, "text": "abc" })).unwrap().contains("reads \"abc\""));
-            assert!(act("app.type", json!({ "window": map.h, "n": n, "text": "def", "add": true })).unwrap().contains("reads \"abcdef\""));
-            assert!(act("app.type", json!({ "window": map.h, "n": n, "text": "x\ny" })).is_err());
-
-            // By keys, into the field that has the keyboard.
-            let h = map.h;
-            let keyed = run(NO, 20, move |c| {
-                let w = window(c, h as i64)?;
-                let p = find(c, &w, n)?;
-                bring_forward(c, h)?;
-                p.el.set_focus().map_err(|e| e.to_string())?;
-                c.sleep(200)?;
-                send_checked(c, &w, &p.rid, false, &[tap(VK_END, true, true), letter('g'), letter('é')])?;
-                c.sleep(300)?;
-                Ok(value_of(&p.el))
-            });
-            println!("keys: {keyed:?}");
-            assert_eq!(plain(&keyed.unwrap().unwrap()), "abcdefgé");
-            assert!(act("app.key", json!({ "window": map.h, "key": "backspace" })).is_ok());
-            assert!(looked(map.h).contains("= \"abcdefg\""));
-
-            // Another window in front: nothing may be typed, neither there nor into the field.
-            let calc = Started::new("Calculator");
-            let c_h = calc.h;
-            run(NO, 10, move |c| bring_forward(c, c_h)).unwrap();
-            assert_ne!(front(), map.h);
-            let calc_before = looked(calc.h);
-            let refused = run(NO, 20, move |c| {
-                let w = window(c, h as i64)?;
-                let p = find(c, &w, n)?;
-                send_checked(c, &w, &p.rid, false, &[letter('7'), letter('7')])
-            });
-            println!("refused: {refused:?}");
-            assert!(refused.unwrap_err().starts_with("Nothing was typed"));
-            std::thread::sleep(Duration::from_millis(500));
-            assert!(looked(map.h).contains("= \"abcdefg\""));
-            assert_eq!(looked(calc.h), calc_before);
         }
     }
 }

@@ -2,5 +2,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    // The part that works on the hidden desktop (agent/space.rs). Before anything else of the app starts.
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some(desktop_lib::AGENT_SPACE) {
+        return desktop_lib::agent_space();
+    }
     desktop_lib::run()
 }

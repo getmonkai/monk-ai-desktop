@@ -791,6 +791,13 @@ fn set_vault(shared: tauri::State<'_, Arc<Shared>>, path: Option<String>) -> Res
     }
 }
 
+#[cfg(windows)]
+pub const AGENT_SPACE: &str = agent::space::FLAG;
+#[cfg(windows)]
+pub fn agent_space() {
+    agent::space::serve();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // A build made to try out updating stays a test copy, also after the installer has started it again.
@@ -903,7 +910,8 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|w, e| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+            // The browser of the jobs closes like any window.
+            if let (tauri::WindowEvent::CloseRequested { api, .. }, "main") = (e, w.label()) {
                 api.prevent_close();
                 let _ = w.hide();
                 updates::used();

@@ -56,6 +56,10 @@ pub fn closed_app(exe: &str, title: &str, blocked: &[String]) -> Option<&'static
     if exe.starts_with("monk-desktop") || exe == "monk ai" {
         return Some("Monk AI does not use its own window.");
     }
+    // Its address bar and Run box start any program.
+    if exe == "explorer" {
+        return Some("The Windows file window is closed to jobs. Use the file steps in a picked folder.");
+    }
     if TERMINALS.contains(&exe) {
         return Some("Terminals are closed to jobs.");
     }
@@ -69,7 +73,7 @@ pub fn closed_app(exe: &str, title: &str, blocked: &[String]) -> Option<&'static
 }
 
 pub fn closed_host(host: &str, blocked: &[String]) -> Option<&'static str> {
-    let h = host.to_lowercase();
+    let h = host.trim_end_matches('.').to_lowercase();
     let local = h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.parse::<std::net::IpAddr>().is_ok() || h.starts_with('[') || !h.contains('.');
     if local {
         return Some("Addresses on this computer or network are closed to jobs.");
@@ -128,6 +132,11 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
             }
         }
         "site.open" | "site.read" | "site.press" | "site.type" | "site.back" => {
+            // A link can lead to another site.
+            let link = if action == "site.press" && !s("url").is_empty() { host_of(s("url")) } else { None };
+            if let Some(why) = link.as_deref().and_then(|h| closed_host(h, seen.blocked)) {
+                return Need::Never(why);
+            }
             let to = if action == "site.open" { host_of(s("url")) } else { Some(seen.host.to_string()).filter(|h| !h.is_empty()) };
             let Some(host) = to else { return Need::Never("That is not a web address.") };
             if let Some(why) = closed_host(&host, seen.blocked) {
@@ -139,7 +148,7 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
                 // Back is a page this job already opened.
                 "site.read" | "site.back" => Need::Free,
                 // Going on within the site that is open; the address itself could carry private things anywhere else.
-                "site.open" | "site.press" if host == seen.host && !s("url").contains('?') => Need::Once(format!("site:{host}")),
+                "site.open" | "site.press" if host == seen.host && link.as_ref().is_none_or(|l| *l == host) && !s("url").contains('?') => Need::Once(format!("site:{host}")),
                 _ if !seen.sources.is_empty() => Need::Every("It sends something to a site after this job read text from outside."),
                 _ => Need::Once(format!("site:{host}")),
             }
@@ -222,10 +231,20 @@ mod tests {
 
     #[test]
     fn closed_sites_and_odd_addresses() {
-        for u in ["http://localhost:3000", "http://192.168.1.1/", "http://[::1]/", "https://www.bankofamerica.com", "file:///c:/x", "https://a.com@b.com/", "http://router/"] {
+        for u in ["http://localhost:3000", "http://192.168.1.1/", "http://[::1]/", "https://www.bankofamerica.com", "file:///c:/x", "https://a.com@b.com/", "http://router/", "http://localhost./"] {
             assert!(never(need("site.open", &json!({ "url": u }), None, None, &NONE)), "{u}");
         }
         assert_eq!(need("site.open", &json!({ "url": "https://example.org/a" }), None, None, &NONE), Need::Once("site:example.org".into()));
+    }
+
+    #[test]
+    fn a_link_to_another_site_counts_as_that_site() {
+        let t = Seen { host: "example.org", sources: &["site:example.org".to_string()], ..NONE };
+        let on = |url: &str| need("site.press", &json!({ "name": "Next", "url": url }), None, None, &t);
+        assert_eq!(on("https://example.org/b"), Need::Once("site:example.org".into()));
+        assert!(every(on("https://other.example/")));
+        assert!(never(on("http://192.168.1.1/")));
+        assert!(never(need("app.open", &json!({}), None, Some(("explorer.exe", "File Explorer")), &NONE)));
     }
 
     #[test]

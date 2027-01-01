@@ -44,6 +44,13 @@ impl Hands for Ways {
             _ => json!(self.mcp.switch(&s("name"), a["on"] == true)?),
         })
     }
+    fn closed(&self, closed: &[String]) {
+        *self.site.closed.lock().unwrap_or_else(|e| e.into_inner()) = closed.to_vec();
+    }
+    fn done(&self) -> String {
+        let left = apps::close();
+        if left.is_empty() { String::new() } else { format!("\n\nStill open in the background, maybe with changes that are not saved: {}. They close when Monk AI closes.", left.join(", ")) }
+    }
     fn quit(&self) {
         self.mcp.stop_all();
     }

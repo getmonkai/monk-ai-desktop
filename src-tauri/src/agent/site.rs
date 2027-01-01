@@ -15,6 +15,7 @@ use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBui
 use super::{Did, gate};
 
 const LABEL: &str = "site";
+const AWAY: f64 = -20_000.0;
 const SCRIPT: &str = include_str!("site.js");
 const TEXT_MAX: usize = 6000;
 const SHORT_MAX: usize = 2500;
@@ -308,6 +309,8 @@ impl Site {
             .title("Monk AI browser")
             // Wide enough that sites show their full layout, search boxes included.
             .inner_size(1280.0, 850.0)
+            // Outside the screen, so nothing pops up while a job works. A click on it in the taskbar brings it in, to sign in.
+            .position(AWAY, AWAY)
             // The user may be typing somewhere else while a job works.
             .focused(false)
             .data_directory(self.dir.clone())
@@ -362,8 +365,10 @@ impl Site {
         let closing = w.clone();
         // lib.rs only hides a window that is closed; this one goes away.
         w.on_window_event(move |e| {
-            if let WindowEvent::CloseRequested { .. } = e {
-                let _ = closing.destroy();
+            match e {
+                WindowEvent::CloseRequested { .. } => drop(closing.destroy()),
+                WindowEvent::Focused(true) if closing.outer_position().is_ok_and(|p| p.x < -10_000) => drop(closing.center()),
+                _ => {}
             }
         });
         Ok(w)
