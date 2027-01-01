@@ -216,6 +216,27 @@ fn shorten(page: &Value, url: &str, find: &str, from: usize, max: usize) -> Stri
     out
 }
 
+// show() also makes a window the active one, and with Monk AI in front that takes the keyboard from the user.
+fn show_quietly(w: &WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+        let h = w.hwnd().map_err(|e| e.to_string())?;
+        unsafe { ShowWindow(h.0 as _, SW_SHOWNOACTIVATE) };
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    w.show().map_err(|e| e.to_string())
+}
+
+// The user really went to it. Windows also reports a focus that only Monk AI itself knows about.
+fn in_front(_w: &WebviewWindow) -> bool {
+    #[cfg(windows)]
+    return _w.hwnd().is_ok_and(|h| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize == h.0 as isize);
+    #[cfg(not(windows))]
+    true
+}
+
 impl Site {
     // data_dir: the app's data folder (MONK_DATA_DIR in a test copy), as lib.rs has it. The sign-ins are kept under it.
     pub fn new(app: AppHandle, data_dir: PathBuf) -> Site {
@@ -309,10 +330,13 @@ impl Site {
             .title("Monk AI browser")
             // Wide enough that sites show their full layout, search boxes included.
             .inner_size(1280.0, 850.0)
-            // Outside the screen, so nothing pops up while a job works. A click on it in the taskbar brings it in, to sign in.
-            .position(AWAY, AWAY)
+            // It is shown only after it was moved off the screen, below.
+            .visible(false)
             // The user may be typing somewhere else while a job works.
             .focused(false)
+            // Windows itself gave it the keyboard when no other window of Monk AI was open (seen 2027-01-01). Now only a click
+            // in the taskbar can.
+            .focusable(false)
             .data_directory(self.dir.clone())
             .initialization_script(SCRIPT.replace("__KEY__", &self.key))
             .on_navigation(move |u| match refuses(u, &lock(&closed)) {
@@ -374,10 +398,22 @@ impl Site {
         w.on_window_event(move |e| {
             match e {
                 WindowEvent::CloseRequested { .. } => drop(closing.destroy()),
-                WindowEvent::Focused(true) if closing.outer_position().is_ok_and(|p| p.x < -10_000) => drop(closing.center()),
+                WindowEvent::Focused(true) if in_front(&closing) && closing.outer_position().is_ok_and(|p| p.x < -10_000) => {
+                    let _ = closing.set_focusable(true);
+                    let _ = closing.show();
+                    let _ = closing.center();
+                }
                 _ => {}
             }
         });
+        // Outside the screen, so nothing pops up while a job works. A click on it in the taskbar brings it in, to sign in.
+        // Not with position() above: a place on no screen is ignored there, and the window came up in view (2027-01-01).
+        let away = w.set_position(tauri::LogicalPosition::new(AWAY, AWAY)).is_ok() && w.outer_position().is_ok_and(|p| p.x < -10_000);
+        if !away {
+            let _ = w.destroy();
+            return Err("The Monk AI browser could not stay off the screen, so it was not opened.".into());
+        }
+        show_quietly(&w)?;
         Ok(w)
     }
 
