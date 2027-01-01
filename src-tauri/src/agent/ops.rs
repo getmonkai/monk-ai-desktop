@@ -67,6 +67,14 @@ impl Agent {
             }
             "begin" => json!(self.begin(s("job"))?),
             "act" => json!(self.act(s("job"), s("action"), &a["args"], s("label"))?),
+            // The picture a step took, for a model that can see. Its place is read from the saved step, never from the caller.
+            "picture" => {
+                use base64::Engine;
+                let st = self.db().step(step()?)?;
+                let file = serde_json::from_str::<Value>(&st.result).ok().filter(|_| st.action == "app.picture").and_then(|v| v["file"].as_str().map(PathBuf::from)).ok_or("There is no picture.")?;
+                let bytes = std::fs::read(file).map_err(|_| "The picture is gone. Take a new one.")?;
+                json!(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+            }
             "answer" => json!(self.answer(step()?, a["yes"] == true)?),
             "undo" => json!(self.undo(step()?)?),
             "stop" => {

@@ -142,7 +142,9 @@ impl Db {
     #[allow(clippy::too_many_arguments)]
     pub fn add_step(&self, job: &str, action: &str, args: &Value, label: &str, state: &str, why: &str, scope: Option<&str>, now: i64) -> R<i64> {
         self.0.execute("INSERT INTO steps (job, action, args, label, state, why, scope, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params![job, action, args.to_string(), label, state, why, scope, now]).map_err(no)?;
-        Ok(self.0.last_insert_rowid())
+        let id = self.0.last_insert_rowid();
+        self.0.execute("UPDATE jobs SET updated = ? WHERE id = ?", params![now, job]).map_err(no)?;
+        Ok(id)
     }
     // From one state to the next, once: two yeses (computer and phone) run a step one time.
     pub fn move_step(&self, id: i64, from: &str, to: &str, result: &str) -> R<bool> {

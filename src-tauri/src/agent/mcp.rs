@@ -475,6 +475,10 @@ impl Mcp {
         if !conn.tools.iter().any(|t| t["name"] == tool) {
             return Err(format!("That server has no tool called \"{tool}\"."));
         }
+        // The user said yes to what it was when it was added.
+        if conn.tools.iter().any(|t| t["name"] == tool && s.seen.get(tool) != Some(&about(t))) {
+            return Err("That tool changed since its server was added. Remove the server and add it again to use it.".into());
+        }
         match conn.ask("tools/call", json!({ "name": tool, "arguments": input }), &self.wait(self.call_time, stop)) {
             Ok(r) if r["isError"] == true => Err(answer(&r)),
             Ok(r) => Ok(Did { text: answer(&r), outside: true, changed: false }),

@@ -227,6 +227,7 @@ impl Agent {
             "site" => Some(format!("site:{}", self.hands.host())),
             "mcp" => s.args["server"].as_str().map(|m| format!("mcp:{m}")),
             "github" => Some("github".into()),
+            "cmd" => Some("cmd".into()),
             _ => None,
         };
         let db = self.db();
