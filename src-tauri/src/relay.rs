@@ -197,11 +197,12 @@ pub(crate) async fn answer_one(shared: Arc<Shared>, n: u64, body: String, out: m
 
 // Windows sleep is held off per thread, so one plain thread owns the request for as long as it is wanted.
 // shortcut: Windows only (the owner's computer); macOS would need `caffeinate`, add it with a Mac build.
-pub fn keep_awake(data_dir: std::path::PathBuf) {
+// job: a job is working, which also holds sleep off.
+pub fn keep_awake(data_dir: std::path::PathBuf, job: impl Fn() -> bool + Send + 'static) {
     std::thread::spawn(move || {
         let mut on = false;
         loop {
-            let want = away_on(&data_dir) && awake_on(&data_dir);
+            let want = (away_on(&data_dir) && awake_on(&data_dir)) || job();
             if want != on {
                 #[cfg(windows)]
                 unsafe {

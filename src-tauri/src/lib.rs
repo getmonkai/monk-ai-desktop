@@ -875,7 +875,7 @@ pub fn run() {
             let _ = shared.app.set(app.handle().clone());
             app.manage(shared.clone());
             app.manage(hardware::Watch::default());
-            app.manage(Arc::new(agent::open(app.handle(), &shared.data_dir, &storage)?));
+            app.manage(Arc::new(agent::open(app.handle(), &shared.data_dir, &storage, keys::OsVault(shared.vault.0))?));
             // Started with the computer, or updated while the window was closed: stay in the tray until opened. The window is
             // made hidden (tauri.conf.json), so nothing flashes.
             if !updates::starts_hidden(&shared.data_dir, std::env::args().any(|a| a == "--tray")) {
@@ -883,7 +883,8 @@ pub fn run() {
             }
             tauri::async_runtime::spawn(link::serve(shared.clone()));
             tauri::async_runtime::spawn(relay::run(shared.clone()));
-            relay::keep_awake(shared.data_dir.clone());
+            let jobs = app.state::<Arc<agent::Agent>>().inner().clone();
+            relay::keep_awake(shared.data_dir.clone(), move || jobs.working());
             // "--model <file.gguf>" starts a model at launch (used for testing and shortcuts).
             let args: Vec<String> = std::env::args().collect();
             if let Some(path) = args.iter().position(|a| a == "--model").and_then(|i| args.get(i + 1)).cloned() {
@@ -922,6 +923,9 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 if let Some(shared) = app.try_state::<Arc<Shared>>() {
                     shared.state.blocking_lock().server = None;
+                }
+                if let Some(agent) = app.try_state::<Arc<agent::Agent>>() {
+                    agent.quit();
                 }
             }
         });

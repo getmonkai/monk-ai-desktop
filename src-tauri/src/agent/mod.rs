@@ -46,6 +46,8 @@ pub trait Hands: Send + Sync {
     fn servers(&self, _op: &str, _a: &Value) -> Result<Value, String> {
         Err("There are no tool servers here.".into())
     }
+    // Monk AI is closing: nothing it started stays behind.
+    fn quit(&self) {}
 }
 
 pub struct Agent {
@@ -87,6 +89,15 @@ impl Agent {
         let j = self.db().add(&id, goal, folders, max_steps.unwrap_or(MAX_STEPS).clamp(1, 500), plan, (self.now)())?;
         (self.tell)(&id);
         Ok(j)
+    }
+
+    // Not one that waits for a model, which would hold sleep off for ever.
+    pub fn working(&self) -> bool {
+        self.db().jobs().is_ok_and(|all| all.iter().any(|j| j.state == "working" && (self.now)() - j.updated < 900_000))
+    }
+
+    pub fn quit(&self) {
+        self.hands.quit();
     }
 
     pub fn begin(&self, id: &str) -> Result<Job, String> {
@@ -270,7 +281,7 @@ impl Agent {
 }
 
 // For the app itself. A file that does not open under this key is set aside, never deleted, like the synced copy.
-pub fn open(app: &tauri::AppHandle, dir: &Path, key: &crate::crypto::Key) -> Result<Agent, String> {
+pub fn open(app: &tauri::AppHandle, dir: &Path, key: &crate::crypto::Key, vault: crate::keys::OsVault) -> Result<Agent, String> {
     use tauri::Emitter;
     let file = dir.join("agent.db");
     let db = match Db::open(&file, key) {
@@ -280,7 +291,7 @@ pub fn open(app: &tauri::AppHandle, dir: &Path, key: &crate::crypto::Key) -> Res
             Db::open(&file, key)?
         }
     };
-    let ways = ways::Ways { mcp: mcp::Mcp::new(dir.into()), site: site::Site::new(app.clone()) };
+    let ways = ways::Ways { mcp: mcp::Mcp::new(dir.into(), Box::new(vault)), site: site::Site::new(app.clone()) };
     let app = app.clone();
     Ok(Agent::new(db, Box::new(ways), Box::new(move |id| drop(app.emit("jobs", id))), crate::now_ms))
 }

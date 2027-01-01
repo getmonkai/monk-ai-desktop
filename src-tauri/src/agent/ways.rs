@@ -1,7 +1,7 @@
 // The ways into programs and sites, behind one door (Hands). Nothing here is about one certain program.
 use std::path::Path;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::mcp::Mcp;
 use super::site::Site;
@@ -29,5 +29,22 @@ impl Hands for Ways {
             "mcp" => self.mcp.go(args, stop),
             _ => commands::go(action, args, folder, stop),
         }
+    }
+    fn servers(&self, op: &str, a: &Value) -> Result<Value, String> {
+        let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+        Ok(match op {
+            "servers" => json!(self.mcp.list()),
+            "tools" => json!(self.mcp.tools()),
+            "server.add" => {
+                let args = serde_json::from_value(a["args"].clone()).unwrap_or_default();
+                let env = a["env"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect();
+                json!(self.mcp.add(&s("name"), &s("command"), args, env)?)
+            }
+            "server.remove" => json!(self.mcp.remove(&s("name"))?),
+            _ => json!(self.mcp.switch(&s("name"), a["on"] == true)?),
+        })
+    }
+    fn quit(&self) {
+        self.mcp.stop_all();
     }
 }
