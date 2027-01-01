@@ -335,8 +335,10 @@ fn save_windows_are_dialogs() {
     std::thread::sleep(Duration::from_secs(1));
     let list = say(act("apps.list", json!({})));
     let save: i64 = list.lines().filter_map(|l| l.split(',').next()?.trim().parse().ok()).find(|&h: &i64| h != pad).expect("no save window");
-    let name = nth(&look(save), "field");
-    assert_eq!(real(save, name)["dialog"], true);
+    // GTK 3 shows nothing readable in here, so the mark is read with a key.
+    let mut args = json!({ "window": save, "key": "enter" });
+    facts("app.key", &mut args).unwrap();
+    assert_eq!(args["dialog"], true);
     end_of_job();
     w.end();
 }

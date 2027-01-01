@@ -5,23 +5,26 @@ pub use super::space::{close, facts, go};
 #[cfg(target_os = "linux")]
 pub use super::linux::{close, facts, go};
 
-#[cfg(not(any(windows, target_os = "linux")))]
-const ONLY: &str = "Monk AI can use other programs on Windows and Linux only for now.";
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub use super::mac::{close, facts, go};
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+const ONLY: &str = "Monk AI can use other programs on Windows, Mac and Linux only for now.";
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn facts(_action: &str, _args: &mut serde_json::Value) -> Result<Option<(String, String)>, String> {
     Err(ONLY.into())
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn go(_action: &str, _args: &serde_json::Value, _stop: &dyn Fn() -> bool) -> Result<super::Did, String> {
     Err(ONLY.into())
 }
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn close() -> Vec<String> {
     vec![]
 }
 
-// What the Windows and the Linux side share, so the model reads the same words from both.
-#[cfg(any(windows, target_os = "linux"))]
+// What the systems share, so the model reads the same words from all of them.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) mod common {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,9 +38,14 @@ pub(super) mod common {
     pub const SHOWN: usize = 40;
     pub const TEXT_MAX: usize = 3000;
     pub const TYPE_MAX: usize = 5000;
+    #[cfg(not(target_os = "macos"))]
     // Key by key is slow, and a text must not stop halfway for lack of time.
     pub const KEYS_MAX: usize = 1000;
+    #[cfg(not(target_os = "macos"))]
     pub const LONG_SIDE: i32 = 1280;
+    // A Mac has no pictures of windows for jobs.
+    const UNREADABLE: &str = if cfg!(target_os = "macos") { "Nothing in this window can be read this way." } else { "Nothing in this window can be read this way. Take a picture of it with app.picture and click with app.click." };
+    const UNCHECKED: &str = if cfg!(target_os = "macos") { "Typed, but the field cannot be read back. Look again to check." } else { "Typed, but the field cannot be read back. Take a picture to check." };
     pub const GONE: &str = "That item is not in the window any more. Look again.";
 
     // One call. It runs on its own thread, so a hung window or a dialog that holds a call cannot hold the job.
@@ -174,10 +182,13 @@ pub(super) mod common {
     }
 
     // No copy and paste: the clipboard is the user's.
+    #[cfg(not(target_os = "macos"))]
     pub const KEY_NAMES: [&str; 13] = ["enter", "escape", "tab", "backspace", "left", "right", "up", "down", "page up", "page down", "home", "end", "delete"];
+    #[cfg(not(target_os = "macos"))]
     pub const WITH_CTRL: [&str; 6] = ["ctrl+s", "ctrl+z", "ctrl+a", "ctrl+f", "ctrl+n", "ctrl+o"];
 
     // The one name of an allowed key, however it was written.
+    #[cfg(not(target_os = "macos"))]
     pub fn key_name(s: &str) -> Res<&'static str> {
         let s: String = s.to_lowercase().chars().filter(|c| !c.is_whitespace() && *c != '_' && *c != '-').collect();
         let s = s.trim_start_matches("arrow").trim_end_matches("arrow");
@@ -221,7 +232,7 @@ pub(super) mod common {
             out.push(format!("{left} more not shown. Use find with a word to see them."));
         }
         if out.is_empty() {
-            out.push("Nothing in this window can be read this way. Take a picture of it with app.picture and click with app.click.".to_string());
+            out.push(UNREADABLE.to_string());
         } else if missed {
             out.insert(0, "Nothing matches those words. This is all there is:".into());
         }
@@ -252,15 +263,17 @@ pub(super) mod common {
         match read {
             Some(now) if plain(&now) == plain(want) => format!("Typed. The field now reads \"{}\".", tidy(&now, 300)),
             Some(now) => format!("The text did not arrive as typed. The field reads \"{}\".", tidy(&now, 300)),
-            None => "Typed, but the field cannot be read back. Take a picture to check.".into(),
+            None => UNCHECKED.into(),
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn scale(w: i32, h: i32) -> f64 {
         (LONG_SIDE as f64 / w.max(h) as f64).min(1.0)
     }
 
     // Shrinks by averaging, and drops the fourth byte.
+    #[cfg(not(target_os = "macos"))]
     pub fn shrink(bgra: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
         let mut out = Vec::with_capacity(nw * nh * 3);
         for y in 0..nh {
@@ -281,6 +294,7 @@ pub(super) mod common {
     }
 
     // Saves a picture of a window where the model's side picks it up.
+    #[cfg(not(target_os = "macos"))]
     pub fn save_png(rgb: &[u8], nw: u32, nh: u32) -> Res<std::path::PathBuf> {
         let fail = |_| "Monk AI could not save the picture.".to_string();
         // Pictures of windows do not stay around.
