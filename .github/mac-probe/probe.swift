@@ -149,6 +149,23 @@ func calculator() {
     w.end("Calculator 7x6"); gone(a)
 }
 
+// Every plain button once: does one of them bring something up?
+func pressAll(_ path: String) {
+    let n = (path as NSString).lastPathComponent
+    guard let a = launch(path) else { print("-- \(n) did not start"); return }
+    let p = a.processIdentifier; nap(6)
+    var pressed = 0, leaks = 0
+    for role in ["AXButton", "AXCheckBox", "AXRadioButton", "AXRow", "AXCell", "AXLink"] {
+        for e in windows(p).flatMap({ all($0) }).filter({ str($0, "AXRole") == role && !["AXCloseButton", "AXFullScreenButton", "AXZoomButton", "AXMinimizeButton"].contains(str($0, "AXSubrole")) }).prefix(20) {
+            let s = say(e), w = Watch(); let r = press(e); nap(0.7)
+            if r == 0 { pressed += 1 }
+            if w.seen.values.contains(where: { $0.alpha > 0 }) || !w.fronts.isEmpty { leaks += 1; w.end("\(n) press \(s) = \(r), hidden \(hiddenAX(p))") } else { w.on = false }
+            if kill(p, 0) != 0 { print("   \(n) ended after \(s)"); return }
+        }
+    }
+    print("-- \(n): \(pressed) presses, \(leaks) brought something up"); gone(a)
+}
+
 func takeover() {
     let te = "/System/Applications/TextEdit.app"
     guard let a = launch(te) else { return }
@@ -169,16 +186,16 @@ func main2() {
     // The sampler must see a normal start, or its silence means nothing.
     var w = Watch(); let c = launch("/System/Applications/TextEdit.app", hidden: false); nap(4); w.end("CONTROL: TextEdit in the open"); if let c { gone(c) }
     v.activate(options: []); nap(1); print("front \(name(front())), \(victim())")
-    textEdit(); calculator()
-    for n in ["Stickies", "Notes", "Reminders", "Preview", "Chess", "Dictionary", "Font Book", "Calendar", "Contacts", "Photos", "Music", "Maps", "Freeform", "Mail", "Safari", "TextEdit"] { appTest("/System/Applications/\(n).app") }
-    for n in ["Safari", "Google Chrome", "Firefox", "Microsoft Edge", "Visual Studio Code", "Xcode", "Utilities/Digital Color Meter"] { appTest("/Applications/\(n).app") }
-    for mode in ["plain", "activate", "regardless", "unhide", "level", "status", "nohide", "late"] {
+    for mode in ["plain", "activate", "regardless", "unhide", "level", "status", "nohide", "late", "menu", "popover", "modal"] {
         w = Watch(); let a = launch(dir + "/Loud.app", args: [mode, "-"]); nap(mode == "late" ? 9 : 4)
         let h = a.map { hiddenAX($0.processIdentifier) } ?? "?"
-        w.end("a program that shows itself: \(mode), hidden \(h)"); if let a { gone(a) }
+        w.end("a program that shows itself: \(mode), started \(a != nil), hidden \(h)"); if let a { gone(a) }
         v.activate(options: []); nap(0.5)
     }
-    takeover()
+    takeover(); v.activate(options: []); nap(0.5)
+    for i in 1...3 { print("round \(i)"); for n in ["Music", "TV", "Podcasts", "Books", "News", "Stocks", "Home", "Voice Memos", "App Store", "Shortcuts", "Photo Booth", "Weather", "Clock", "FaceTime", "Messages", "Image Playground", "Journal", "QuickTime Player", "Utilities/Disk Utility"] where i == 1 || n == "Music" { appTest("/System/Applications/\(n).app"); v.activate(options: []) } }
+    for n in ["Calculator", "Stickies", "Notes", "Reminders", "Chess", "Dictionary", "Font Book", "Calendar", "Contacts", "Photos", "Maps", "Freeform", "Mail"] { pressAll("/System/Applications/\(n).app"); v.activate(options: []) }
+    for n in ["Google Chrome", "Firefox", "Microsoft Edge"] { let t = Process(); t.executableURL = URL(fileURLWithPath: "/usr/bin/xattr"); t.arguments = ["-l", "/Applications/\(n).app"]; try! t.run(); t.waitUntilExit(); appTest("/Applications/\(n).app") }
     print("END \(victim())"); exit(0)
 }
 Thread.detachNewThread(main2)

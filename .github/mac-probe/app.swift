@@ -19,6 +19,9 @@ final class D: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         let show = { self.w.makeKeyAndOrderFront(nil); self.w.makeFirstResponder(self.t)
             if mode == "activate" || mode == "late" || mode == "victim" { NSApp.activate(ignoringOtherApps: true) }
             if mode == "regardless" || mode == "level" || mode == "nohide" || mode == "late" { self.w.orderFrontRegardless() }
+            if mode == "menu" { let m = NSMenu(); m.addItem(withTitle: "One", action: nil, keyEquivalent: ""); m.popUp(positioning: nil, at: .zero, in: self.t) }
+            if mode == "popover" { let p = NSPopover(); p.contentViewController = NSViewController(); p.contentViewController!.view = NSView(frame: NSRect(x: 0, y: 0, width: 80, height: 80)); p.show(relativeTo: self.t.bounds, of: self.t, preferredEdge: .maxY) }
+            if mode == "modal" { let a = NSAlert(); a.messageText = "Loud"; a.runModal() }
             if mode == "unhide" || mode == "late" { NSApp.unhide(nil) } }
         if mode == "late" { DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: show) } else { show() }
         save()
