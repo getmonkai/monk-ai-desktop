@@ -20,7 +20,7 @@ pub fn hash(b: &[u8]) -> String {
 }
 
 // Keys and passwords are never shown to a model, and Git's own folder is changed only through Git.
-fn private(p: &Path) -> bool {
+pub(super) fn private(p: &Path) -> bool {
     let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let ext = n.rsplit('.').next().unwrap_or("");
     n.starts_with(".env") || n.starts_with("id_rsa") || n.starts_with("id_ed25519") || [".npmrc", ".netrc", ".git-credentials", "credentials.json", ".pypirc"].contains(&n.as_str()) || ["pem", "key", "p8", "p12", "pfx", "kdbx", "keystore", "jks"].contains(&ext)
