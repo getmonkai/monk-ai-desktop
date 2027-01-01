@@ -792,10 +792,14 @@ fn set_vault(shared: tauri::State<'_, Arc<Shared>>, path: Option<String>) -> Res
 }
 
 #[cfg(windows)]
-pub const AGENT_SPACE: &str = agent::space::FLAG;
-#[cfg(windows)]
+use agent::space as helper;
+#[cfg(target_os = "linux")]
+use agent::linux as helper;
+#[cfg(any(windows, target_os = "linux"))]
+pub const AGENT_SPACE: &str = helper::FLAG;
+#[cfg(any(windows, target_os = "linux"))]
 pub fn agent_space() {
-    agent::space::serve();
+    helper::serve();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

@@ -37,6 +37,10 @@
   "bundle": {
     "active": true,
     "macOS": { "entitlements": "Entitlements.plist" },
+    "linux": {
+      "deb": { "depends": ["xvfb", "at-spi2-core", "dbus"] },
+      "rpm": { "depends": ["xorg-x11-server-Xvfb", "at-spi2-core", "dbus-daemon"] }
+    },
     "targets": "all",
     "icon": [
       "icons/32x32.png",
