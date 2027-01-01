@@ -32,6 +32,23 @@ const TERMINALS: [&str; 20] = [
 const SECRETS: [&str; 13] = ["1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "nordpass", "protonpass", "enpass", "credentialuibroker", "consent", "securityhealthsystray", "keychain access"];
 const BROWSERS: [&str; 11] = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "safari", "chromium", "iexplore", "zen"];
 
+// The same on Linux, by the name of the program file (agent/linux.rs). Extra names do no harm on Windows.
+const LINUX_TERMINALS: &[&str] = &[
+    "gnome-terminal-server", "gnome-terminal.real", "gnome-console", "kgx", "ptyxis", "tilix", "terminator", "xfce4-terminal", "mate-terminal", "lxterminal", "qterminal", "deepin-terminal", "foot", "wezterm", "wezterm-gui", "urxvt", "rxvt", "rxvt-unicode", "st", "uxterm", "lxterm", "x-terminal-emulator",
+    "terminology", "sakura", "guake", "tilda", "yakuake", "ghostty", "blackbox", "cool-retro-term", "cosmic-term", "warp-terminal", "contour", "rio", "hyper", "tabby", "io.elementary.terminal",
+];
+const LINUX_FILES: &[&str] = &["nautilus", "dolphin", "thunar", "nemo", "caja", "pcmanfm", "pcmanfm-qt", "konqueror", "krusader", "cosmic-files", "io.elementary.files", "doublecmd", "spacefm", "mc"];
+const LINUX_SECRETS: &[&str] = &[
+    "seahorse", "gnome-keyring", "kwalletmanager", "kwalletmanager5", "gsecrets", "secrets", "keepass2", "proton-pass", "gcr-prompter", "gcr4-ssh-askpass", "ssh-askpass", "ksshaskpass", "pinentry", "pinentry-gnome3", "pinentry-qt", "pinentry-gtk-2",
+    "polkit-gnome-authentication-agent-1", "polkit-kde-authentication-agent-1", "lxqt-policykit-agent", "lxpolkit", "pkexec", "sudo", "gksu",
+];
+// Settings of the computer, and whatever installs software.
+const LINUX_SYSTEM: &[&str] = &[
+    "gnome-control-center", "systemsettings", "systemsettings5", "xfce4-settings-manager", "mate-control-center", "cinnamon-settings", "lxqt-config", "gnome-tweaks", "dconf-editor", "gnome-software", "plasma-discover", "synaptic", "pamac-manager", "update-manager", "software-properties-gtk",
+    "mintinstall", "gdebi-gtk", "snap-store", "software-center", "flatseal", "gufw", "firewall-config", "gnome-disks", "gparted", "partitionmanager", "users-admin", "timeshift", "timeshift-gtk", "deja-dup",
+];
+const LINUX_BROWSERS: &[&str] = &["librewolf", "epiphany", "falkon", "waterfox", "floorp", "thorium-browser", "ungoogled-chromium", "microsoft-edge", "torbrowser-launcher"];
+
 fn words(s: &str) -> Vec<String> {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
 }
@@ -60,10 +77,16 @@ pub fn closed_app(exe: &str, title: &str, blocked: &[String]) -> Option<&'static
     if exe == "explorer" {
         return Some("The Windows file window is closed to jobs. Use the file steps in a picked folder.");
     }
-    if TERMINALS.contains(&exe) {
+    if LINUX_FILES.contains(&exe) {
+        return Some("The file manager is closed to jobs. Use the file steps in a picked folder.");
+    }
+    if LINUX_SYSTEM.contains(&exe) {
+        return Some("System settings and software installers are closed to jobs.");
+    }
+    if TERMINALS.contains(&exe) || LINUX_TERMINALS.contains(&exe) {
         return Some("Terminals are closed to jobs.");
     }
-    if SECRETS.contains(&exe) || t.contains("windows security") || t.contains("user account control") {
+    if SECRETS.contains(&exe) || LINUX_SECRETS.contains(&exe) || t.contains("windows security") || t.contains("user account control") {
         return Some("Password managers and security windows are closed to jobs.");
     }
     if bankish(exe) || bankish(title) {
@@ -126,7 +149,8 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
                 return Need::Never(why);
             }
             let exe = exe.to_lowercase();
-            let browser = BROWSERS.contains(&exe.trim_end_matches(".exe"));
+            let stem = exe.trim_end_matches(".exe");
+            let browser = BROWSERS.contains(&stem) || LINUX_BROWSERS.contains(&stem);
             match action {
                 "app.press" if s("kind") == "password" => Need::Never("Password boxes are closed to jobs."),
                 "app.type" if s("kind") == "password" => Need::Never("Password boxes are closed to jobs."),
@@ -259,5 +283,16 @@ mod tests {
         assert_eq!(need("mcp.call", &json!({ "server": "x", "tool": "get_scene" }), None, None, &NONE), Need::Once("mcp:x:get_scene".into()));
         assert!(every(need("cmd.run", &json!({}), Some("p"), None, &NONE)));
         assert!(never(need("files.format", &json!({}), Some("p"), None, &NONE)));
+    }
+
+    #[test]
+    fn linux_programs_are_closed_too() {
+        for exe in ["gnome-terminal-server", "kgx", "ptyxis", "xterm", "nautilus", "dolphin", "thunar", "seahorse", "gsecrets", "keepassxc", "gnome-control-center", "synaptic", "pkexec", "monk-desktop"] {
+            assert!(closed_app(exe, "x", &[]).is_some(), "{exe}");
+        }
+        for exe in ["mousepad", "gnome-calculator", "featherpad"] {
+            assert!(closed_app(exe, "x", &[]).is_none(), "{exe}");
+        }
+        assert!(every(need("app.type", &json!({}), None, Some(("librewolf", "x")), &NONE)));
     }
 }
