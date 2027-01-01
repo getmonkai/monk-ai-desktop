@@ -650,6 +650,9 @@ mod tests {
         let t = to_openai(&json!({ "messages": [], "top_p": 0.9, "top_k": 20, "min_p": 0.1, "penalty_repeat": 9.0, "seed": 42 }));
         assert_eq!((t["top_p"].as_f64(), t["top_k"].as_i64(), t["min_p"].as_f64(), t["repeat_penalty"].as_f64(), t["seed"].as_u64()), (Some(0.9), Some(20), Some(0.1), Some(2.0), Some(42)));
         assert!(to_openai(&json!({ "messages": [], "seed": -1 }))["seed"].is_null());
+        // A form is written in the order of its fields. Sorted by name, a small model could not end a job (2027-01-01): 1 of 12 steps right, not 11.
+        let form: Value = serde_json::from_str(r#"{"messages":[],"response_format":{"properties":{"next":1,"answer":2}}}"#).unwrap();
+        assert!(to_openai(&form).to_string().contains(r#"{"next":1,"answer":2}"#));
         let j = to_openai(&json!({ "messages": [], "response_format": { "type": "json_schema" } }));
         assert_eq!(j["reasoning_format"], "deepseek");
     }
