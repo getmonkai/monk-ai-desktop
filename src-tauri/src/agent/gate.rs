@@ -39,7 +39,10 @@ const SECRETS: [&str; 13] = ["1password", "bitwarden", "keepass", "keepassxc", "
 const BROWSERS: [&str; 11] = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "safari", "chromium", "iexplore", "zen"];
 
 // The same on a Mac, by the name of the app in the Applications folder.
-const MAC_TERMINALS: &[&str] = &["iterm", "warp", "warppreview", "ghostty", "wezterm", "hyper", "tabby", "rio"];
+const MAC_TERMINALS: &[&str] = &[
+    "iterm", "warp", "warppreview", "ghostty", "wezterm", "rio", "visual studio code", "visual studio code - insiders", "vscodium", "windsurf", "zed", "nova", "xcode", "intellij idea", "intellij idea ce", "pycharm", "pycharm ce", "webstorm", "rider", "clion", "goland", "phpstorm", "rustrover", "android studio",
+    "sublime text", "idle", "python launcher",
+];
 const MAC_FILES: &[&str] = &["finder", "path finder", "forklift", "commander one", "marta", "qspace pro"];
 const MAC_SECRETS: &[&str] = &["passwords", "1password 7", "proton pass", "strongbox", "macpass", "securityagent", "coreservicesuiagent"];
 // Settings of the computer, whatever installs software, and whatever runs scripts.
@@ -329,7 +332,7 @@ mod tests {
 
     #[test]
     fn mac_programs_are_closed_too() {
-        for exe in ["Terminal", "iTerm.app", "Warp", "kitty", "Alacritty", "Ghostty", "Finder", "Keychain Access", "Passwords", "1Password", "Bitwarden", "System Settings", "Script Editor", "Automator", "Activity Monitor", "Installer", "Monk AI"] {
+        for exe in ["Terminal", "Visual Studio Code", "iTerm.app", "Warp", "kitty", "Alacritty", "Ghostty", "Finder", "Keychain Access", "Passwords", "1Password", "Bitwarden", "System Settings", "Script Editor", "Automator", "Activity Monitor", "Installer", "Monk AI"] {
             assert!(closed_app(exe, "x", &[]).is_some(), "{exe}");
         }
         for exe in ["TextEdit", "Calculator", "Stickies"] {

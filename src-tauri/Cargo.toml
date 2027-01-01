@@ -61,6 +61,12 @@ windows-sys = { version = "0.59", features = [
 # Pictures of a window (agent/apps.rs).
 png = "0.18"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Starting programs hidden (agent/mac.rs). Tauri uses the same ones.
+block2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSRunningApplication", "NSWorkspace", "block2", "libc"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSError", "NSString", "NSURL"] }
+
 [profile.release]
 codegen-units = 1
 lto = true

@@ -2,93 +2,88 @@
 #[cfg(windows)]
 pub use super::space::{close, facts, go};
 
-#[cfg(not(windows))]
-const ONLY: &str = "Monk AI can use other programs on Windows only for now.";
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub use super::mac::{close, facts, go};
+
+#[cfg(not(any(windows, target_os = "macos")))]
+const ONLY: &str = "Monk AI can use other programs on Windows and Mac only for now.";
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn facts(_action: &str, _args: &mut serde_json::Value) -> Result<Option<(String, String)>, String> {
     Err(ONLY.into())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn go(_action: &str, _args: &serde_json::Value, _stop: &dyn Fn() -> bool) -> Result<super::Did, String> {
     Err(ONLY.into())
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn close() -> Vec<String> {
     vec![]
 }
 
-#[cfg(windows)]
-pub(super) mod win {
+// What the systems share, so the model reads the same words from all of them.
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) mod common {
     use std::collections::HashMap;
-    use std::ffi::c_void;
-    use std::mem::{size_of, zeroed};
-    use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, LazyLock, Mutex, mpsc};
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
-    use serde_json::{Value, json};
-    use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UISelectionItemPattern, UITextPattern, UITogglePattern, UIValuePattern};
-    use uiautomation::types::{ControlType, ExpandCollapseState, Handle, ToggleState, TreeScope, UIProperty};
-    use uiautomation::{UIAutomation, UIElement};
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-    use windows_sys::Win32::Graphics::Gdi::{ScreenToClient, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject};
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
-    use windows_sys::Win32::Storage::Xps::PrintWindow;
-    use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
-    use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    use serde_json::Value;
 
-    use super::super::{Did, gate};
+    pub type Res<T> = Result<T, String>;
 
-    type Res<T> = Result<T, String>;
-
-    const SHOWN: usize = 40;
-    const TEXT_MAX: usize = 3000;
-    const TYPE_MAX: usize = 5000;
+    pub const SHOWN: usize = 40;
+    pub const TEXT_MAX: usize = 3000;
+    pub const TYPE_MAX: usize = 5000;
+    #[cfg(not(target_os = "macos"))]
     // Key by key is slow, and a text must not stop halfway for lack of time.
-    const KEYS_MAX: usize = 1000;
-    const LONG_SIDE: i32 = 1280;
-    const GONE: &str = "That item is not in the window any more. Look again.";
+    pub const KEYS_MAX: usize = 1000;
+    #[cfg(not(target_os = "macos"))]
+    pub const LONG_SIDE: i32 = 1280;
+    // A Mac has no pictures of windows for jobs.
+    const UNREADABLE: &str = if cfg!(target_os = "macos") { "Nothing in this window can be read this way." } else { "Nothing in this window can be read this way. Take a picture of it with app.picture and click with app.click." };
+    const UNCHECKED: &str = if cfg!(target_os = "macos") { "Typed, but the field cannot be read back. Look again to check." } else { "Typed, but the field cannot be read back. Take a picture to check." };
+    pub const GONE: &str = "That item is not in the window any more. Look again.";
 
     // One call. It runs on its own thread, so a hung window or a dialog that holds a call cannot hold the job.
     #[derive(Clone, Default)]
-    pub(super) struct Call {
+    pub struct Call {
         cancel: Arc<AtomicBool>,
         // Something was done to the window, so a late answer is not the same as a failure.
         sent: Arc<AtomicBool>,
     }
     impl Call {
-        fn check(&self) -> Res<()> {
+        pub fn check(&self) -> Res<()> {
             if self.cancel.load(Ordering::SeqCst) { Err("Stopped.".into()) } else { Ok(()) }
         }
-        fn sleep(&self, ms: u64) -> Res<()> {
+        pub fn sleep(&self, ms: u64) -> Res<()> {
             std::thread::sleep(Duration::from_millis(ms));
             self.check()
         }
         // Asked right before anything is done to a window: a call that was given up on must not act late.
-        fn act(&self) -> Res<()> {
+        pub fn act(&self) -> Res<()> {
             self.check()?;
             self.sent.store(true, Ordering::SeqCst);
             Ok(())
         }
     }
 
-    pub(super) fn run<T: Send + 'static>(stop: &dyn Fn() -> bool, secs: u64, f: impl FnOnce(&Call) -> Res<T> + Send + 'static) -> Res<T> {
+    pub fn run<T: Send + 'static>(stop: &dyn Fn() -> bool, secs: u64, f: impl FnOnce(&Call) -> Res<T> + Send + 'static) -> Res<T> {
         let call = Call::default();
         let (tx, rx) = mpsc::channel();
         let c = call.clone();
         std::thread::spawn(move || {
+            #[cfg(windows)]
             let com = unsafe {
+                use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+                use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-                CoInitializeEx(null(), COINIT_MULTITHREADED as u32) >= 0
+                CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) >= 0
             };
             let _ = tx.send(f(&c));
+            #[cfg(windows)]
             if com {
-                unsafe { CoUninitialize() };
+                unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
             }
         });
         let end = Instant::now() + Duration::from_secs(secs);
@@ -106,6 +101,240 @@ pub(super) mod win {
             }
         }
     }
+
+    pub fn num(args: &Value, k: &str) -> Res<i64> {
+        args[k].as_i64().or_else(|| args[k].as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(|| format!("Give the {k} as a number."))
+    }
+
+    // One line, short: text from a window must not look like lines of our own.
+    pub fn tidy(s: &str, max: usize) -> String {
+        let one = s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+        if one.chars().count() <= max { one } else { format!("{}...", one.chars().take(max).collect::<String>()) }
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct App {
+        pub name: String,
+        pub exe: String,
+        // The program file and what its shortcut adds. Empty for one that Windows only opens on the user's screen.
+        pub file: String,
+        pub line: String,
+    }
+
+    pub fn resolve<'a>(want: &str, apps: &'a [App]) -> Res<&'a App> {
+        let want = want.trim().to_lowercase();
+        if want.is_empty() {
+            return Err("Say which program to open.".into());
+        }
+        let words: Vec<&str> = want.split_whitespace().collect();
+        let low = |a: &App| a.name.to_lowercase();
+        if let Some(a) = apps.iter().find(|a| low(a) == want) {
+            return Ok(a);
+        }
+        let tests: [&dyn Fn(&str) -> bool; 3] = [&|n| n.starts_with(&want), &|n| n.contains(&want), &|n| words.iter().all(|w| n.contains(w))];
+        let mut near: Vec<&App> = Vec::new();
+        for t in tests {
+            near = apps.iter().filter(|a| t(&low(a))).collect();
+            if near.len() == 1 {
+                return Ok(near[0]);
+            }
+            if !near.is_empty() {
+                break;
+            }
+        }
+        if near.is_empty() {
+            near = apps.iter().filter(|a| words.iter().any(|w| w.len() > 2 && low(a).contains(w))).collect();
+        }
+        let names: Vec<&str> = near.iter().take(5).map(|a| a.name.as_str()).collect();
+        Err(match names.len() {
+            0 => "No installed program has that name.".into(),
+            _ => format!("Say which one exactly: {}.", names.join(", ")),
+        })
+    }
+
+    // "field 'Characters to copy :'" is about Characters to copy.
+    pub fn find_words(s: &str) -> Vec<String> {
+        s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !["field", "button", "the", "a"].contains(w)).map(String::from).collect()
+    }
+
+    // The positions in now that were not there before, counting doubles.
+    pub fn fresh(old: &[String], now: &[String]) -> Vec<usize> {
+        let mut have: HashMap<&str, usize> = HashMap::new();
+        for l in old {
+            *have.entry(l).or_default() += 1;
+        }
+        (0..now.len())
+            .filter(|&i| match have.get_mut(now[i].as_str()) {
+                Some(n) if *n > 0 => {
+                    *n -= 1;
+                    false
+                }
+                _ => true,
+            })
+            .collect()
+    }
+
+    pub fn plain(s: &str) -> String {
+        s.replace("\r\n", "\n").replace('\r', "\n").trim_end_matches('\n').to_string()
+    }
+
+    // No copy and paste: the clipboard is the user's.
+    #[cfg(not(target_os = "macos"))]
+    pub const KEY_NAMES: [&str; 13] = ["enter", "escape", "tab", "backspace", "left", "right", "up", "down", "page up", "page down", "home", "end", "delete"];
+    #[cfg(not(target_os = "macos"))]
+    pub const WITH_CTRL: [&str; 6] = ["ctrl+s", "ctrl+z", "ctrl+a", "ctrl+f", "ctrl+n", "ctrl+o"];
+
+    // The one name of an allowed key, however it was written.
+    #[cfg(not(target_os = "macos"))]
+    pub fn key_name(s: &str) -> Res<&'static str> {
+        let s: String = s.to_lowercase().chars().filter(|c| !c.is_whitespace() && *c != '_' && *c != '-').collect();
+        let s = s.trim_start_matches("arrow").trim_end_matches("arrow");
+        let s = match s {
+            "esc" => "escape",
+            "return" => "enter",
+            "del" => "delete",
+            other => other,
+        };
+        let found = WITH_CTRL.iter().copied().find(|k| *k == s).or_else(|| KEY_NAMES.iter().copied().find(|k| k.replace(' ', "") == s));
+        found.ok_or_else(|| format!("That key is not allowed. Use one of: {}, {}.", KEY_NAMES.join(", "), WITH_CTRL.join(", ")))
+    }
+
+    // One thing in a window, as look() lists it.
+    pub trait Entry {
+        fn usable(&self) -> bool;
+        fn line(&self) -> &str;
+    }
+
+    pub fn listing<P: Entry>(parts: &[P], find: &str, mut shown_line: impl FnMut(&P) -> String) -> String {
+        let words = find_words(find);
+        let has = |p: &P, x: &String| p.line().to_lowercase().contains(x.as_str());
+        let every = |p: &P| words.iter().all(|x| has(p, x));
+        // Nothing with all the words: then the whole list, or the model would lose the numbers it needs.
+        let missed = !words.is_empty() && !parts.iter().any(every);
+        let (mut out, mut numbered, mut text, mut left) = (Vec::new(), 0, 0, 0);
+        for p in parts.iter().filter(|p| missed || every(p)) {
+            let room = if p.usable() { numbered < SHOWN } else { text + p.line().len() <= TEXT_MAX };
+            if !room {
+                left += 1;
+                continue;
+            }
+            if p.usable() {
+                numbered += 1;
+            } else {
+                text += p.line().len();
+            }
+            out.push(shown_line(p));
+        }
+        if left > 0 {
+            out.push(format!("{left} more not shown. Use find with a word to see them."));
+        }
+        if out.is_empty() {
+            out.push(UNREADABLE.to_string());
+        } else if missed {
+            out.insert(0, "Nothing matches those words. This is all there is:".into());
+        }
+        out.join("\n")
+    }
+
+    // What a press, key or click changed. now(i): the line for the i-th of the new lines.
+    pub fn difference(new_windows: &[(isize, String)], closed: bool, old: &[String], last: &[String], mut now: impl FnMut(usize) -> String) -> String {
+        let mut out: Vec<String> = new_windows.iter().map(|(h, title)| format!("New window {h}: {}. Use app.look on it.", tidy(title, 120))).collect();
+        if closed {
+            out.push("The window closed.".into());
+        } else {
+            let new = fresh(old, last);
+            out.extend(new.iter().take(15usize.saturating_sub(out.len())).map(|&i| format!("Now: {}", now(i))));
+            if new.is_empty() {
+                out.extend(fresh(last, old).iter().map(|&i| format!("Gone: {}", old[i])));
+            }
+            if new.len() > 15 {
+                out.truncate(14);
+                out.push("More changed. Use app.look.".into());
+            }
+        }
+        out.truncate(15);
+        if out.is_empty() { "Nothing changed.".into() } else { out.join("\n") }
+    }
+
+    pub fn typed(read: Option<String>, want: &str) -> String {
+        match read {
+            Some(now) if plain(&now) == plain(want) => format!("Typed. The field now reads \"{}\".", tidy(&now, 300)),
+            Some(now) => format!("The text did not arrive as typed. The field reads \"{}\".", tidy(&now, 300)),
+            None => UNCHECKED.into(),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn scale(w: i32, h: i32) -> f64 {
+        (LONG_SIDE as f64 / w.max(h) as f64).min(1.0)
+    }
+
+    // Shrinks by averaging, and drops the fourth byte.
+    #[cfg(not(target_os = "macos"))]
+    pub fn shrink(bgra: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(nw * nh * 3);
+        for y in 0..nh {
+            let (y0, y1) = (y * h / nh, ((y + 1) * h / nh).max(y * h / nh + 1));
+            for x in 0..nw {
+                let (x0, x1) = (x * w / nw, ((x + 1) * w / nw).max(x * w / nw + 1));
+                let mut sum = [0u32; 3];
+                for yy in y0..y1 {
+                    for px in bgra[(yy * w + x0) * 4..(yy * w + x1) * 4].chunks_exact(4) {
+                        sum = [sum[0] + px[2] as u32, sum[1] + px[1] as u32, sum[2] + px[0] as u32];
+                    }
+                }
+                let n = ((y1 - y0) * (x1 - x0)) as u32;
+                out.extend(sum.map(|s| (s / n) as u8));
+            }
+        }
+        out
+    }
+
+    // Saves a picture of a window where the model's side picks it up.
+    #[cfg(not(target_os = "macos"))]
+    pub fn save_png(rgb: &[u8], nw: u32, nh: u32) -> Res<std::path::PathBuf> {
+        let fail = |_| "Monk AI could not save the picture.".to_string();
+        // Pictures of windows do not stay around.
+        for old in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+            if old.file_name().to_string_lossy().starts_with("monk-window-") && old.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(600))) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+        let path = std::env::temp_dir().join(format!("monk-window-{:032x}.png", rand::random::<u128>()));
+        let file = std::fs::File::create_new(&path).map_err(fail)?;
+        let mut png = png::Encoder::new(std::io::BufWriter::new(file), nw, nh);
+        png.set_color(png::ColorType::Rgb);
+        png.set_depth(png::BitDepth::Eight);
+        let mut out = png.write_header().map_err(|_| "Monk AI could not save the picture.")?;
+        out.write_image_data(rgb).and_then(|()| out.finish()).map_err(|_| "Monk AI could not save the picture.")?;
+        Ok(path)
+    }
+}
+
+#[cfg(windows)]
+pub(super) mod win {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UILegacyIAccessiblePattern, UISelectionItemPattern, UITextPattern, UITogglePattern, UIValuePattern};
+    use uiautomation::types::{ControlType, ExpandCollapseState, Handle, ToggleState, TreeScope, UIProperty};
+    use uiautomation::{UIAutomation, UIElement};
+    use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows_sys::Win32::Graphics::Gdi::{ScreenToClient, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    use super::common::*;
+    use super::super::{Did, gate};
 
     pub fn facts(action: &str, args: &mut Value) -> Res<Option<(String, String)>> {
         let (action, mut a) = (action.to_string(), args.clone());
@@ -162,10 +391,6 @@ pub(super) mod win {
             _ => {}
         }
         Ok((w.exe, w.title))
-    }
-
-    fn num(args: &Value, k: &str) -> Res<i64> {
-        args[k].as_i64().or_else(|| args[k].as_str().and_then(|s| s.trim().parse().ok())).ok_or_else(|| format!("Give the {k} as a number."))
     }
 
     // ---- Windows
@@ -307,12 +532,6 @@ pub(super) mod win {
         Ok(Win { h, pid, app_pid, exe, title })
     }
 
-    // One line, short: text from a window must not look like lines of our own.
-    fn tidy(s: &str, max: usize) -> String {
-        let one = s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
-        if one.chars().count() <= max { one } else { format!("{}...", one.chars().take(max).collect::<String>()) }
-    }
-
     fn list() -> Res<Did> {
         let mut out = Vec::new();
         for h in top_windows().into_iter().filter(|&h| listed(h)) {
@@ -344,15 +563,6 @@ pub(super) mod win {
     }
 
     // ---- Opening programs
-
-    #[derive(Debug, Clone, PartialEq)]
-    pub(super) struct App {
-        pub name: String,
-        pub exe: String,
-        // The program file and what its shortcut adds. Empty for one that Windows only opens on the user's screen.
-        pub file: String,
-        pub line: String,
-    }
 
     // A fixed script: nothing the model wrote goes near a shell.
     const FIND_APPS: &str = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$s=New-Object -ComObject WScript.Shell;$a=@(Get-StartApps|%{@{n=$_.Name;id=$_.AppID}});$l=@(foreach($d in [Environment]::GetFolderPath('CommonStartMenu'),[Environment]::GetFolderPath('StartMenu')){Get-ChildItem -LiteralPath $d -Recurse -Filter *.lnk -ErrorAction SilentlyContinue|%{@{n=$_.BaseName;p=$_.FullName;t=($k=$s.CreateShortcut($_.FullName)).TargetPath;g=$k.Arguments}}});$p=@(Get-AppxPackage|%{$k=$_;try{[xml]$m=Get-Content -LiteralPath \"$($k.InstallLocation)\\AppxManifest.xml\" -Raw -ErrorAction Stop;foreach($x in $m.Package.Applications.Application){if($x.EntryPoint -eq 'Windows.FullTrustApplication' -or $x.RuntimeBehavior -in 'win32App','packagedClassicApp'){@{i=\"$($k.PackageFamilyName)!$($x.Id)\";e=\"$($k.InstallLocation)\\$($x.Executable)\"}}}}catch{}});ConvertTo-Json -Compress -Depth 3 @{a=$a;l=$l;p=$p}";
@@ -449,37 +659,6 @@ pub(super) mod win {
         }
     }
 
-    fn resolve<'a>(want: &str, apps: &'a [App]) -> Res<&'a App> {
-        let want = want.trim().to_lowercase();
-        if want.is_empty() {
-            return Err("Say which program to open.".into());
-        }
-        let words: Vec<&str> = want.split_whitespace().collect();
-        let low = |a: &App| a.name.to_lowercase();
-        if let Some(a) = apps.iter().find(|a| low(a) == want) {
-            return Ok(a);
-        }
-        let tests: [&dyn Fn(&str) -> bool; 3] = [&|n| n.starts_with(&want), &|n| n.contains(&want), &|n| words.iter().all(|w| n.contains(w))];
-        let mut near: Vec<&App> = Vec::new();
-        for t in tests {
-            near = apps.iter().filter(|a| t(&low(a))).collect();
-            if near.len() == 1 {
-                return Ok(near[0]);
-            }
-            if !near.is_empty() {
-                break;
-            }
-        }
-        if near.is_empty() {
-            near = apps.iter().filter(|a| words.iter().any(|w| w.len() > 2 && low(a).contains(w))).collect();
-        }
-        let names: Vec<&str> = near.iter().take(5).map(|a| a.name.as_str()).collect();
-        Err(match names.len() {
-            0 => "No installed program has that name.".into(),
-            _ => format!("Say which one exactly: {}.", names.join(", ")),
-        })
-    }
-
     fn open(c: &Call, args: &Value) -> Res<Did> {
         let t = |k: &str| args[k].as_str().unwrap_or("");
         let (name, file, line) = (t("name"), t("file"), t("line"));
@@ -556,6 +735,15 @@ pub(super) mod win {
                 items.push(now);
                 items.len()
             }
+        }
+    }
+
+    impl Entry for Part {
+        fn usable(&self) -> bool {
+            self.usable
+        }
+        fn line(&self) -> &str {
+            &self.line
         }
     }
 
@@ -703,11 +891,6 @@ pub(super) mod win {
         if p.usable && !p.rid.is_empty() { format!("{} {}", number(w, p), p.line) } else { p.line.clone() }
     }
 
-    // "field 'Characters to copy :'" is about Characters to copy.
-    fn find_words(s: &str) -> Vec<String> {
-        s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !["field", "button", "the", "a"].contains(w)).map(String::from).collect()
-    }
-
     fn look(c: &Call, args: &Value) -> Res<Did> {
         let w = open_window(c, args)?;
         if unsafe { IsIconic(hw(w.h)) } != 0 {
@@ -720,34 +903,8 @@ pub(super) mod win {
             c.sleep(1000)?;
             parts = snapshot(c, &w, None)?;
         }
-        let words = find_words(args["find"].as_str().unwrap_or(""));
-        let has = |p: &Part, x: &String| p.line.to_lowercase().contains(x.as_str());
-        let every = |p: &Part| words.iter().all(|x| has(p, x));
-        // Nothing with all the words: then the whole list, or the model would lose the numbers it needs.
-        let missed = !words.is_empty() && !parts.iter().any(every);
-        let (mut out, mut numbered, mut text, mut left) = (Vec::new(), 0, 0, 0);
-        for p in parts.iter().filter(|p| missed || every(p)) {
-            let room = if p.usable { numbered < SHOWN } else { text + p.line.len() <= TEXT_MAX };
-            if !room {
-                left += 1;
-                continue;
-            }
-            if p.usable {
-                numbered += 1;
-            } else {
-                text += p.line.len();
-            }
-            out.push(shown_line(&w, p));
-        }
-        if left > 0 {
-            out.push(format!("{left} more not shown. Use find with a word to see them."));
-        }
-        if out.is_empty() {
-            out.push("Nothing in this window can be read this way. Take a picture of it with app.picture and click with app.click.".to_string());
-        } else if missed {
-            out.insert(0, "Nothing matches those words. This is all there is:".into());
-        }
-        Ok(Did { text: format!("Window {}: {}\n{}", w.h, tidy(&w.title, 120), out.join("\n")), outside: true, ..Default::default() })
+        let out = listing(&parts, args["find"].as_str().unwrap_or(""), |p| shown_line(&w, p));
+        Ok(Did { text: format!("Window {}: {}\n{}", w.h, tidy(&w.title, 120), out), outside: true, ..Default::default() })
     }
 
     // The window of a call that is about to do something: checked once more, right here.
@@ -781,23 +938,6 @@ pub(super) mod win {
         Ok(Before { lines: snapshot(c, w, None)?.into_iter().map(|p| p.line).collect(), windows: top_windows().into_iter().filter(|&h| listed(h)).collect() })
     }
 
-    // The positions in now that were not there before, counting doubles.
-    fn fresh(old: &[String], now: &[String]) -> Vec<usize> {
-        let mut have: HashMap<&str, usize> = HashMap::new();
-        for l in old {
-            *have.entry(l).or_default() += 1;
-        }
-        (0..now.len())
-            .filter(|&i| match have.get_mut(now[i].as_str()) {
-                Some(n) if *n > 0 => {
-                    *n -= 1;
-                    false
-                }
-                _ => true,
-            })
-            .collect()
-    }
-
     // Waits until the window holds still (3 s at most) and says what is different.
     fn changes(c: &Call, w: &Win, old: &Before) -> Res<String> {
         let end = Instant::now() + Duration::from_secs(3);
@@ -816,28 +956,15 @@ pub(super) mod win {
                 break;
             }
         }
-        let mut out = Vec::new();
+        let mut new_windows = Vec::new();
         for h in top_windows().into_iter().filter(|&h| listed(h) && pid_of(h) == w.pid && !old.windows.contains(&h)) {
             let title = text_of(h, false);
             if gate::closed_app(&w.exe, &title, &[]).is_none() {
-                out.push(format!("New window {h}: {}. Use app.look on it.", tidy(&title, 120)));
+                new_windows.push((h, title));
             }
         }
-        if unsafe { IsWindow(hw(w.h)) == 0 || IsWindowVisible(hw(w.h)) == 0 } {
-            out.push("The window closed.".into());
-        } else {
-            let new = fresh(&old.lines, &last);
-            out.extend(new.iter().take(15usize.saturating_sub(out.len())).map(|&i| format!("Now: {}", shown_line(w, &parts[i]))));
-            if new.is_empty() {
-                out.extend(fresh(&last, &old.lines).iter().map(|&i| format!("Gone: {}", old.lines[i])));
-            }
-            if new.len() > 15 {
-                out.truncate(14);
-                out.push("More changed. Use app.look.".into());
-            }
-        }
-        out.truncate(15);
-        Ok(if out.is_empty() { "Nothing changed.".into() } else { out.join("\n") })
+        let closed = unsafe { IsWindow(hw(w.h)) == 0 || IsWindowVisible(hw(w.h)) == 0 };
+        Ok(difference(&new_windows, closed, &old.lines, &last, |i| shown_line(w, &parts[i])))
     }
 
     fn done(text: String) -> Res<Did> {
@@ -947,10 +1074,6 @@ pub(super) mod win {
         h != 0 && text_of(h, true).to_lowercase().contains("edit") && unsafe { GetWindowLongPtrW(hw(h), GWL_STYLE) } & ES_MULTILINE as isize != 0
     }
 
-    fn plain(s: &str) -> String {
-        s.replace("\r\n", "\n").replace('\r', "\n").trim_end_matches('\n').to_string()
-    }
-
     fn type_text(c: &Call, args: &Value) -> Res<Did> {
         let w = open_window(c, args)?;
         let text = args["text"].as_str().ok_or("Give the text to type.")?.replace("\r\n", "\n").replace('\r', "\n");
@@ -1003,11 +1126,7 @@ pub(super) mod win {
             letters(c, h, &text)?;
         }
         c.sleep(250)?;
-        done(match read() {
-            Some(now) if plain(&now) == plain(&want) => format!("Typed. The field now reads \"{}\".", tidy(&now, 300)),
-            Some(now) => format!("The text did not arrive as typed. The field reads \"{}\".", tidy(&now, 300)),
-            None => "Typed, but the field cannot be read back. Take a picture to check.".into(),
-        })
+        done(typed(read(), &want))
     }
 
     pub(super) struct Key {
@@ -1022,23 +1141,13 @@ pub(super) mod win {
         ("left", VK_LEFT, true), ("right", VK_RIGHT, true), ("up", VK_UP, true), ("down", VK_DOWN, true),
         ("page up", VK_PRIOR, true), ("page down", VK_NEXT, true), ("home", VK_HOME, true), ("end", VK_END, true), ("delete", VK_DELETE, true),
     ];
-    // No copy and paste: the clipboard is the user's.
-    const WITH_CTRL: [&str; 6] = ["ctrl+s", "ctrl+z", "ctrl+a", "ctrl+f", "ctrl+n", "ctrl+o"];
-
     pub(super) fn parse_key(s: &str) -> Res<Key> {
-        let s: String = s.to_lowercase().chars().filter(|c| !c.is_whitespace() && *c != '_' && *c != '-').collect();
-        let s = s.trim_start_matches("arrow").trim_end_matches("arrow");
-        let s = match s {
-            "esc" => "escape",
-            "return" => "enter",
-            "del" => "delete",
-            other => other,
-        };
-        if let Some(k) = WITH_CTRL.iter().find(|k| **k == s) {
-            return Ok(Key { name: k, vk: k.as_bytes()[5].to_ascii_uppercase() as u16, ctrl: true, extended: false });
+        let name = key_name(s)?;
+        if name.starts_with("ctrl+") {
+            return Ok(Key { name, vk: name.as_bytes()[5].to_ascii_uppercase() as u16, ctrl: true, extended: false });
         }
-        let found = KEYS.iter().find(|k| k.0.replace(' ', "") == s);
-        found.map(|&(name, vk, extended)| Key { name, vk, ctrl: false, extended }).ok_or_else(|| format!("That key is not allowed. Use one of: {}, {}.", KEYS.map(|k| k.0).join(", "), WITH_CTRL.join(", ")))
+        let found = KEYS.iter().find(|k| k.0 == name);
+        found.map(|&(name, vk, extended)| Key { name, vk, ctrl: false, extended }).ok_or_else(|| "That key is not allowed.".into())
     }
 
     fn key(c: &Call, args: &Value) -> Res<Did> {
@@ -1062,10 +1171,6 @@ pub(super) mod win {
             return Err("That window has no size right now.".into());
         }
         Ok(r)
-    }
-
-    fn scale(w: i32, h: i32) -> f64 {
-        (LONG_SIDE as f64 / w.max(h) as f64).min(1.0)
     }
 
     // The window alone, as blue-green-red-unused bytes from the top. Also works when other windows cover it.
@@ -1092,26 +1197,6 @@ pub(super) mod win {
         }
     }
 
-    // Shrinks by averaging, and drops the fourth byte.
-    fn shrink(bgra: &[u8], w: usize, h: usize, nw: usize, nh: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(nw * nh * 3);
-        for y in 0..nh {
-            let (y0, y1) = (y * h / nh, ((y + 1) * h / nh).max(y * h / nh + 1));
-            for x in 0..nw {
-                let (x0, x1) = (x * w / nw, ((x + 1) * w / nw).max(x * w / nw + 1));
-                let mut sum = [0u32; 3];
-                for yy in y0..y1 {
-                    for px in bgra[(yy * w + x0) * 4..(yy * w + x1) * 4].chunks_exact(4) {
-                        sum = [sum[0] + px[2] as u32, sum[1] + px[1] as u32, sum[2] + px[0] as u32];
-                    }
-                }
-                let n = ((y1 - y0) * (x1 - x0)) as u32;
-                out.extend(sum.map(|s| (s / n) as u8));
-            }
-        }
-        out
-    }
-
     fn picture(c: &Call, args: &Value) -> Res<Did> {
         let w = open_window(c, args)?;
         if unsafe { IsIconic(hw(w.h)) } != 0 {
@@ -1123,20 +1208,7 @@ pub(super) mod win {
         let s = scale(wide_px, high);
         let (nw, nh) = (((wide_px as f64 * s).round() as u32).max(1), ((high as f64 * s).round() as u32).max(1));
         let rgb = shrink(&capture(w.h, wide_px, high)?, wide_px as usize, high as usize, nw as usize, nh as usize);
-        let fail = |_| "Monk AI could not save the picture.".to_string();
-        // Pictures of windows do not stay around.
-        for old in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
-            if old.file_name().to_string_lossy().starts_with("monk-window-") && old.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e > Duration::from_secs(600))) {
-                let _ = std::fs::remove_file(old.path());
-            }
-        }
-        let path = std::env::temp_dir().join(format!("monk-window-{:032x}.png", rand::random::<u128>()));
-        let file = std::fs::File::create_new(&path).map_err(fail)?;
-        let mut png = png::Encoder::new(std::io::BufWriter::new(file), nw, nh);
-        png.set_color(png::ColorType::Rgb);
-        png.set_depth(png::BitDepth::Eight);
-        let mut out = png.write_header().map_err(|_| "Monk AI could not save the picture.")?;
-        out.write_image_data(&rgb).and_then(|()| out.finish()).map_err(|_| "Monk AI could not save the picture.")?;
+        let path = save_png(&rgb, nw, nh)?;
         lock(&PICTURES).insert(w.h, (wide_px, high, s));
         done(json!({ "file": path, "width": nw, "height": nh, "scale": s }).to_string())
     }

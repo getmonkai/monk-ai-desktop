@@ -6,6 +6,8 @@ pub mod commands;
 pub mod db;
 pub mod folder;
 pub mod gate;
+#[cfg(target_os = "macos")]
+pub mod mac;
 pub mod mcp;
 pub mod ops;
 mod proxy;
