@@ -447,6 +447,9 @@ impl Mcp {
     }
 
     pub fn go(&self, args: &Value, stop: &dyn Fn() -> bool) -> Result<Did, String> {
+        // Counted from here, or a stop that comes while the server still starts is lost and the tool runs on.
+        let begun = self.epoch.load(Ordering::SeqCst);
+        let stop: &dyn Fn() -> bool = &|| stop() || self.epoch.load(Ordering::SeqCst) != begun;
         let (name, tool) = (args["server"].as_str().unwrap_or(""), args["tool"].as_str().unwrap_or(""));
         let s = self.server(name)?;
         if !s.on {
