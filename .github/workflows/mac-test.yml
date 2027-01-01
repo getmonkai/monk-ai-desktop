@@ -1,0 +1,32 @@
+# Tests of jobs that use programs on a Mac (src-tauri/src/agent/mac.rs). Only for the test branch; no secrets, nothing is published.
+name: Mac test
+on:
+  push:
+    branches: [agent-mac-test]
+permissions:
+  contents: read
+concurrency:
+  group: mac-test
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: This computer
+        run: |
+          sw_vers; uname -m; csrutil status; id -un
+          for db in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do sudo sqlite3 "$db" "select service, client, auth_value from access where service = 'kTCCServiceAccessibility'" || true; done
+          ls /Applications
+      - name: Build
+        run: |
+          d="$RUNNER_TEMP/p"; mkdir -p "$d"; cd .github/mac-probe
+          swiftc -O probe.swift -o "$d/probe"
+          for n in Victim Loud; do
+            mkdir -p "$d/$n.app/Contents/MacOS"; swiftc -O app.swift -o "$d/$n.app/Contents/MacOS/$n"
+            printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>%s</string><key>CFBundleIdentifier</key><string>chat.monkai.test.%s</string><key>CFBundlePackageType</key><string>APPL</string></dict></plist>' $n $n > "$d/$n.app/Contents/Info.plist"
+            codesign --force --sign - "$d/$n.app"
+          done
+      - name: Probe
+        run: '"$RUNNER_TEMP/p/probe" "$RUNNER_TEMP/p"'
