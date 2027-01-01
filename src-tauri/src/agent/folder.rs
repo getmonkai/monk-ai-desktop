@@ -28,6 +28,48 @@ pub(super) fn private(p: &Path) -> bool {
 }
 
 // Where a name from the model points, and the picked folder it is in. Links are followed first, so none can lead outside.
+// A folder a job asks for: one of the user's own by its name, or by its whole path. The user says yes to it once.
+pub fn find(name: &str) -> Result<PathBuf, String> {
+    let name = name.trim().trim_end_matches(['/', '\\']);
+    // Looking at a network address would already sign in there.
+    if name.replace('\\', "/").starts_with("//") {
+        return Err("Folders of other computers are closed to jobs.".into());
+    }
+    let (first, rest) = name.split_once(['/', '\\']).unwrap_or((name, ""));
+    let own = match first.to_lowercase().trim_start_matches("my ") {
+        "downloads" | "download" => dirs::download_dir(),
+        "documents" => dirs::document_dir(),
+        "desktop" => dirs::desktop_dir(),
+        "pictures" | "photos" => dirs::picture_dir(),
+        "music" => dirs::audio_dir(),
+        "videos" => dirs::video_dir(),
+        _ => None,
+    };
+    let p = match own {
+        Some(o) => o.join(rest),
+        None if Path::new(name).is_absolute() => PathBuf::from(name),
+        None => return Err("Say which folder it is, such as Downloads or Documents/Taxes, or ask the user.".into()),
+    };
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("That folder does not exist.".into());
+    }
+    small(&p)?;
+    if private(&p.canonicalize().map_err(|_| "That folder does not exist.")?) {
+        return Err("Files with keys or passwords are closed to jobs.".into());
+    }
+    Ok(p)
+}
+
+// The whole disk or the whole home folder would make "only in folders you picked" mean nothing.
+pub fn small(f: &Path) -> Result<(), String> {
+    let real = f.canonicalize().map_err(|_| "That folder does not exist.".to_string())?;
+    let home = dirs::home_dir().and_then(|h| h.canonicalize().ok());
+    if !real.is_dir() || home.is_some_and(|h| h.starts_with(&real)) {
+        return Err("Pick a smaller folder, such as one project.".into());
+    }
+    Ok(())
+}
+
 pub fn place(folders: &[PathBuf], name: &str) -> Result<(PathBuf, PathBuf), String> {
     let out = || format!("\"{name}\" is not in a folder you picked for this job.");
     let first = folders.first().ok_or_else(|| "This job has no folder.".to_string())?;

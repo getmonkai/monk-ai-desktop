@@ -10,7 +10,8 @@ use crate::crypto::Key;
 
 const SCHEMA: &str = "PRAGMA foreign_keys = ON;
   CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, goal TEXT NOT NULL, state TEXT NOT NULL, folders TEXT NOT NULL, memo TEXT NOT NULL DEFAULT '',
-    sources TEXT NOT NULL DEFAULT '[]', changed INTEGER NOT NULL DEFAULT 0, max_steps INTEGER NOT NULL, answer TEXT NOT NULL DEFAULT '', plan TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+    sources TEXT NOT NULL DEFAULT '[]', changed INTEGER NOT NULL DEFAULT 0, max_steps INTEGER NOT NULL, answer TEXT NOT NULL DEFAULT '', plan TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL,
+    chat TEXT, told INTEGER);
   CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, action TEXT NOT NULL, args TEXT NOT NULL,
     label TEXT NOT NULL, state TEXT NOT NULL, why TEXT NOT NULL DEFAULT '', scope TEXT, result TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
   CREATE INDEX IF NOT EXISTS steps_by_job ON steps (job, id);
@@ -39,6 +40,8 @@ pub struct Job {
     pub plan: Option<String>,
     pub created: i64,
     pub updated: i64,
+    pub chat: Option<String>,
+    pub told: Option<i64>,
 }
 
 // waiting: asked, not run. started: running, or cut off by a restart (unknown). refused: the user said no.
@@ -64,9 +67,9 @@ fn no(e: rusqlite::Error) -> String {
 }
 
 fn job(r: &Row) -> rusqlite::Result<Job> {
-    Ok(Job { id: r.get(0)?, goal: r.get(1)?, state: r.get(2)?, folders: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), memo: r.get(4)?, sources: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(), changed: r.get(6)?, max_steps: r.get(7)?, answer: r.get(8)?, plan: r.get(9)?, created: r.get(10)?, updated: r.get(11)? })
+    Ok(Job { id: r.get(0)?, goal: r.get(1)?, state: r.get(2)?, folders: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), memo: r.get(4)?, sources: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(), changed: r.get(6)?, max_steps: r.get(7)?, answer: r.get(8)?, plan: r.get(9)?, created: r.get(10)?, updated: r.get(11)?, chat: r.get(12)?, told: r.get(13)? })
 }
-const JOB: &str = "SELECT id, goal, state, folders, memo, sources, changed, max_steps, answer, plan, created, updated FROM jobs";
+const JOB: &str = "SELECT id, goal, state, folders, memo, sources, changed, max_steps, answer, plan, created, updated, chat, told FROM jobs";
 fn step(r: &Row) -> rusqlite::Result<Step> {
     Ok(Step { id: r.get(0)?, job: r.get(1)?, action: r.get(2)?, args: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), label: r.get(4)?, state: r.get(5)?, why: r.get(6)?, scope: r.get(7)?, result: r.get(8)?, at: r.get(9)?, undo: r.get(10)? })
 }
@@ -123,6 +126,16 @@ impl Db {
             self.0.execute("UPDATE steps SET state = 'refused' WHERE job = ? AND state = 'waiting'", [id]).map_err(no)?;
         }
         Ok(done)
+    }
+    // The chat a job was asked in, and later the time of the reply that says how it went.
+    pub fn in_chat(&self, id: &str, chat: &str) -> R<()> {
+        self.0.execute("UPDATE jobs SET chat = ? WHERE id = ?", params![chat, id]).map(|_| ()).map_err(no)
+    }
+    pub fn told(&self, id: &str, at: i64) -> R<()> {
+        self.0.execute("UPDATE jobs SET told = ? WHERE id = ?", params![at, id]).map(|_| ()).map_err(no)
+    }
+    pub fn folders(&self, id: &str, folders: &[PathBuf]) -> R<()> {
+        self.0.execute("UPDATE jobs SET folders = ? WHERE id = ?", params![serde_json::to_string(folders).unwrap_or_default(), id]).map(|_| ()).map_err(no)
     }
     pub fn memo(&self, id: &str, memo: &str) -> R<()> {
         self.0.execute("UPDATE jobs SET memo = ? WHERE id = ?", params![memo, id]).map(|_| ()).map_err(no)

@@ -113,6 +113,12 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
         "git.push" => if folder.is_some() { Need::Every("It sends your work to GitHub.") } else { Need::Never("Jobs only work in folders you picked.") },
         "github.look" => Need::Once("github".into()),
         "cmd.run" => Need::Every("It runs a command."),
+        // A question to the user: only the user can answer it.
+        "ask.user" => Need::Every("Monk AI has a question."),
+        "folder.use" => match folder {
+            Some(f) => Need::Once(format!("folder:{f}")),
+            None => Need::Never("There is no such folder."),
+        },
         "apps.list" => Need::Free,
         "app.open" | "app.look" | "app.press" | "app.type" | "app.key" | "app.picture" | "app.click" => {
             let Some((exe, title)) = app else { return Need::Never("That window is not open.") };

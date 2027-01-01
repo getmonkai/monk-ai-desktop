@@ -27,6 +27,8 @@ const RESULT_MAX: usize = 12_000;
 // Switches, kept with what the user allowed. All are off until the user turns them on.
 pub const SCREEN: &str = "on:screen";
 pub const PHONE: &str = "on:phone";
+// A message in a chat can become a job. Off until the jobs pass their mark.
+pub const CHATS: &str = "on:chats";
 pub const PLANS: &str = "on:plans";
 
 // What a step did. outside: its text was written by someone else. changed: files of the project are different now.
@@ -86,12 +88,7 @@ impl Agent {
             return Err("Say what the job is.".into());
         }
         for f in folders {
-            // The whole disk or the whole home folder would make "only in folders you picked" mean nothing.
-            let real = f.canonicalize().map_err(|_| "That folder does not exist.".to_string())?;
-            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).and_then(|h| PathBuf::from(h).canonicalize().ok());
-            if !real.is_dir() || home.is_some_and(|h| h.starts_with(&real)) {
-                return Err("Pick a smaller folder, such as one project.".into());
-            }
+            folder::small(f)?;
         }
         let id: String = crate::keys::new_key()[..8].iter().map(|b| format!("{b:02x}")).collect();
         let j = self.db().add(&id, goal, folders, max_steps.unwrap_or(MAX_STEPS).clamp(1, 500), plan, (self.now)())?;
@@ -123,12 +120,20 @@ impl Agent {
     pub fn stop(&self, id: &str) -> Result<(), String> {
         self.stopped.lock().unwrap_or_else(|e| e.into_inner()).insert(id.into());
         self.db().finish(id, "stopped", "", (self.now)())?;
+        // Waits for the step that is running, which ends by itself now.
+        self.close_up(id);
         (self.tell)(id);
         Ok(())
     }
 
+    // Another job in the middle of its work may still need the programs that are open.
+    fn close_up(&self, id: &str) -> String {
+        let needed = self.db().jobs().is_ok_and(|all| all.iter().any(|j| j.id != id && ["working", "asking", "paused"].contains(&j.state.as_str())));
+        if needed { String::new() } else { self.hands.done() }
+    }
+
     pub fn finish(&self, id: &str, ok: bool, answer: &str) -> Result<(), String> {
-        let left = self.hands.done();
+        let left = self.close_up(id);
         self.db().finish(id, if ok { "done" } else { "failed" }, &cut(&format!("{answer}{left}")), (self.now)())?;
         (self.tell)(id);
         Ok(())
@@ -186,6 +191,11 @@ impl Agent {
             args["path"] = json!(real);
             folder = Some(root.display().to_string());
         }
+        if action == "folder.use" {
+            let p = folder::find(args["name"].as_str().unwrap_or(""))?;
+            folder = Some(p.display().to_string());
+            args["path"] = json!(p);
+        }
         let app = if ["app.", "apps.", "site."].iter().any(|p| action.starts_with(p)) { self.hands.facts(action, args)? } else { None };
         if let Some((exe, _)) = &app {
             args["program"] = json!(exe.to_lowercase());
@@ -200,11 +210,19 @@ impl Agent {
     }
 
     // The user's answer to a waiting step, from this computer or the phone.
-    pub fn answer(&self, id: i64, yes: bool) -> Result<Step, String> {
+    // say: what the user typed instead. It is never a yes, whatever it says: the step does not run, and the model reads the words.
+    pub fn answer(&self, id: i64, yes: bool, say: &str) -> Result<Step, String> {
         let s = self.db().step(id)?;
         let j = self.db().job(&s.job)?;
-        let to = if yes { "started" } else { "refused" };
-        if !self.db().move_step(id, "waiting", to, if yes { "" } else { "The user said no to this step." })? {
+        let say = cut(say.trim());
+        let yes = yes && say.is_empty();
+        let question = s.action == "ask.user";
+        if question && yes {
+            return Err("Pick an answer or type one.".into());
+        }
+        let to = if yes { "started" } else if question && !say.is_empty() { "done" } else { "refused" };
+        let words = if yes { String::new() } else if say.is_empty() { "The user said no to this step.".into() } else { format!("The user answered: {say}") };
+        if !self.db().move_step(id, "waiting", to, &words)? {
             return Err("That was already answered.".into());
         }
         // One job works at a time: this one goes on after the other.
@@ -261,6 +279,14 @@ impl Agent {
         let p = PathBuf::from(t("path"));
         let read = |text: String| Ok(Did { text, ..Default::default() });
         let plan = match s.action.as_str() {
+            "folder.use" => {
+                // The newest one first: names without a folder are looked up there.
+                let mut all = self.db().job(&j.id)?.folders;
+                all.retain(|f| *f != p);
+                all.insert(0, p.clone());
+                self.db().folders(&j.id, &all)?;
+                return read(folder::list(&p)?);
+            }
             "files.list" => return read(folder::list(&p)?),
             "files.search" => return read(folder::search(&p, t("query"))?),
             "files.read" => return read(folder::read(&p, n("from", 1), n("lines", 200).min(400))?),
@@ -357,9 +383,9 @@ mod tests {
         let st = s.a.act(&j, "files.write", &w, "Write a.txt").unwrap();
         assert_eq!((st.state.as_str(), s.dir.join("a.txt").exists()), ("waiting", false));
         assert!(s.a.act(&j, "files.list", &json!({}), "").is_err(), "nothing runs while a question is open");
-        let st = s.a.answer(st.id, true).unwrap();
+        let st = s.a.answer(st.id, true, "").unwrap();
         assert_eq!((st.state.as_str(), st.undo), ("done", true));
-        assert!(s.a.answer(st.id, true).is_err(), "one yes, one run");
+        assert!(s.a.answer(st.id, true, "").is_err(), "one yes, one run");
         let again = s.a.act(&j, "files.write", &json!({ "path": "b.txt", "text": "x" }), "").unwrap();
         assert_eq!(again.state, "done");
         s.a.undo(st.id).unwrap();
@@ -373,10 +399,10 @@ mod tests {
         let s = set();
         let j = start(&s);
         let st = s.a.act(&j, "app.press", &json!({}), "").unwrap();
-        assert_eq!(s.a.answer(st.id, false).unwrap().state, "refused");
+        assert_eq!(s.a.answer(st.id, false, "").unwrap().state, "refused");
         let st = s.a.act(&j, "app.press", &json!({}), "").unwrap();
         s.a.stop(&j).unwrap();
-        assert!(s.a.answer(st.id, true).is_err());
+        assert!(s.a.answer(st.id, true, "").is_err());
         assert_eq!(s.pressed.load(Ordering::SeqCst), 0);
         assert!(s.a.act(&j, "files.list", &json!({}), "").is_err());
     }
@@ -386,7 +412,7 @@ mod tests {
         let s = set();
         let j = start(&s);
         let st = s.a.act(&j, "app.press", &json!({}), "").unwrap();
-        s.a.answer(st.id, true).unwrap();
+        s.a.answer(st.id, true, "").unwrap();
         assert_eq!(s.a.act(&j, "app.press", &json!({}), "").unwrap().state, "done");
         assert_eq!(s.a.act(&j, "site.read", &json!({}), "").unwrap().state, "done");
         assert_eq!(s.a.act(&j, "app.press", &json!({}), "").unwrap().state, "waiting");
@@ -397,7 +423,7 @@ mod tests {
         let s = set();
         let j = start(&s);
         let st = s.a.act(&j, "app.look", &json!({}), "").unwrap();
-        s.a.answer(st.id, true).unwrap();
+        s.a.answer(st.id, true, "").unwrap();
         assert_eq!(s.a.db().job(&j).unwrap().sources, ["app:gimp.exe"]);
         assert_eq!(s.a.act(&j, "app.press", &json!({}), "").unwrap().state, "done");
         assert_eq!(s.a.act(&j, "files.write", &json!({ "path": "a.txt", "text": "x" }), "").unwrap().why, "This job read text from outside, so Monk AI asks each time.");
@@ -439,7 +465,7 @@ mod tests {
         let st = s.a.act(&j, "app.press", &json!({ "name": "the model says Bold" }), "").unwrap();
         assert_eq!(st.args["name"], "Bold");
         *s.button.lock().unwrap() = "Italic".into();
-        assert_eq!(s.a.answer(st.id, true).unwrap().state, "failed");
+        assert_eq!(s.a.answer(st.id, true, "").unwrap().state, "failed");
         assert_eq!(s.pressed.load(Ordering::SeqCst), 0);
     }
 
@@ -497,5 +523,45 @@ mod tests {
         };
         let at = format!("127.0.0.1:{}", std::env::var("AGENT_PORT").unwrap());
         axum::serve(tokio::net::TcpListener::bind(at).await.unwrap(), axum::Router::new().route("/", axum::routing::post(go))).await.unwrap();
+    }
+
+    #[test]
+    fn typed_words_are_never_a_yes() {
+        let set = set();
+        let (a, dir) = (&set.a, set.dir.clone());
+        std::fs::write(dir.join("a.txt"), "1").unwrap();
+        let j = a.add("Clean up", &[dir.clone()], None, None).unwrap();
+        a.begin(&j.id).unwrap();
+        for words in ["ok but only the copy", "yes", "Delete"] {
+            let s = a.act(&j.id, "files.delete", &json!({ "path": "a.txt" }), "Delete a.txt").unwrap();
+            assert_eq!(s.state, "waiting");
+            // Even together with a yes.
+            let s = a.answer(s.id, true, words).unwrap();
+            assert_eq!((s.state.as_str(), s.result), ("refused", format!("The user answered: {words}")));
+            assert!(dir.join("a.txt").exists());
+        }
+        let q = a.act(&j.id, "ask.user", &json!({ "question": "Which one?" }), "Which one?").unwrap();
+        assert!(a.answer(q.id, true, "").is_err(), "a question has no yes");
+        let q = a.answer(q.id, false, "The second").unwrap();
+        assert_eq!((q.state.as_str(), q.result.as_str()), ("done", "The user answered: The second"));
+        assert_eq!(a.db().job(&j.id).unwrap().state, "working");
+    }
+
+    #[test]
+    fn a_folder_is_used_after_a_yes() {
+        let set = set();
+        let (a, dir) = (&set.a, set.dir.clone());
+        let j = a.add("Read my list", &[], None, None).unwrap();
+        a.begin(&j.id).unwrap();
+        std::fs::write(dir.join("list.txt"), "milk").unwrap();
+        assert_eq!(a.act(&j.id, "files.read", &json!({ "path": "list.txt" }), "").unwrap().state, "failed");
+        for big in [dirs::home_dir().unwrap().display().to_string(), "C:\\".into(), "/".into(), "..".into(), "secrets".into()] {
+            assert_eq!(a.act(&j.id, "folder.use", &json!({ "name": big }), "").unwrap().state, "failed", "{big}");
+        }
+        let s = a.act(&j.id, "folder.use", &json!({ "name": dir }), "").unwrap();
+        assert_eq!(s.state, "waiting");
+        assert!(a.db().job(&j.id).unwrap().folders.is_empty());
+        assert!(a.answer(s.id, true, "").unwrap().result.contains("list.txt"));
+        assert!(a.act(&j.id, "files.read", &json!({ "path": "list.txt" }), "").unwrap().result.contains("milk"));
     }
 }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 use tauri::State;
 
-use super::{Agent, PHONE, PLANS, SCREEN};
+use super::{Agent, CHATS, PHONE, PLANS, SCREEN};
 
 const PHONE_MAY: [&str; 8] = ["jobs", "job", "add", "answer", "stop", "undo", "plans", "plan.pick"];
 // A long job's steps, without the whole text of every file it read.
@@ -63,7 +63,12 @@ impl Agent {
                         return Err("Pick that folder on the computer once first.".into());
                     }
                 }
-                json!(self.add(s("goal"), &folders, a["maxSteps"].as_i64(), a["plan"].as_str())?)
+                let j = self.add(s("goal"), &folders, a["maxSteps"].as_i64(), a["plan"].as_str())?;
+                if !s("chat").is_empty() {
+                    self.db().in_chat(&j.id, s("chat"))?;
+                    (self.tell)(&j.id);
+                }
+                json!(self.db().job(&j.id)?)
             }
             "begin" => json!(self.begin(s("job"))?),
             "act" => json!(self.act(s("job"), s("action"), &a["args"], s("label"))?),
@@ -75,7 +80,7 @@ impl Agent {
                 let bytes = std::fs::read(file).map_err(|_| "The picture is gone. Take a new one.")?;
                 json!(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
             }
-            "answer" => json!(self.answer(step()?, a["yes"] == true)?),
+            "answer" => json!(self.answer(step()?, a["yes"] == true, s("say"))?),
             "undo" => json!(self.undo(step()?)?),
             "stop" => {
                 // No id: the one Stop, for everything.
@@ -87,6 +92,11 @@ impl Agent {
             }
             "finish" => {
                 self.finish(s("job"), a["ok"] == true, s("answer"))?;
+                Value::Null
+            }
+            "told" => {
+                self.db().told(s("job"), a["at"].as_i64().unwrap_or(now))?;
+                (self.tell)(s("job"));
                 Value::Null
             }
             "memo" => {
@@ -104,13 +114,14 @@ impl Agent {
             "allowed" => {
                 let db = self.db();
                 let (on, grants): (Vec<String>, Vec<String>) = db.grants()?.into_iter().partition(|g| g.starts_with("on:"));
-                json!({ "grants": grants, "closed": db.closed()?, "phone": on.iter().any(|x| x == PHONE), "screen": on.iter().any(|x| x == SCREEN), "plans": on.iter().any(|x| x == PLANS) })
+                json!({ "grants": grants, "closed": db.closed()?, "phone": on.iter().any(|x| x == PHONE), "screen": on.iter().any(|x| x == SCREEN), "plans": on.iter().any(|x| x == PLANS), "chats": on.iter().any(|x| x == CHATS) })
             }
             "switch" => {
                 let name = match s("name") {
                     "phone" => PHONE,
                     "screen" => SCREEN,
                     "plans" => PLANS,
+                    "chats" => CHATS,
                     _ => return Err("There is no such switch.".into()),
                 };
                 if a["on"] == true { self.db().grant(name, now)? } else { self.db().take_back(name)? }
