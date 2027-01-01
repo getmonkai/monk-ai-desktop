@@ -11,9 +11,9 @@ pub enum Need {
     Never(&'static str),
 }
 
-// tainted: the job read text written by someone else. changed: it changed a file, so running the project runs its own code.
+// sources: the places whose text the job read, written by someone else. changed: it changed a file, so running the project runs its own code.
 pub struct Seen<'a> {
-    pub tainted: bool,
+    pub sources: &'a [String],
     pub changed: bool,
     // The site open now, and the programs and sites the user closed.
     pub host: &'a str,
@@ -139,7 +139,7 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
                 "site.read" => Need::Free,
                 // Going on within the site that is open; the address itself could carry private things anywhere else.
                 "site.open" | "site.press" if host == seen.host && !s("url").contains('?') => Need::Once(format!("site:{host}")),
-                _ if seen.tainted => Need::Every("It sends something to a site after this job read text from outside."),
+                _ if !seen.sources.is_empty() => Need::Every("It sends something to a site after this job read text from outside."),
                 _ => Need::Once(format!("site:{host}")),
             }
         }
@@ -157,7 +157,8 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
     };
     match n {
         // Text from outside can try to give orders, so an earlier yes does not count any more. Reading on in the open site does.
-        Need::Once(ref scope) if seen.tainted && !(action.starts_with("site.") && *scope == format!("site:{}", seen.host) && action != "site.type") => Need::Every("This job read text from outside, so Monk AI asks each time."),
+        // Going on in the program or site the text came from is fine, and so is looking.
+        Need::Once(ref scope) if action != "app.look" && seen.sources.iter().any(|s| scope != s && !scope.starts_with(&format!("{s}:"))) => Need::Every("This job read text from outside, so Monk AI asks each time."),
         n => n,
     }
 }
@@ -167,7 +168,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const NONE: Seen = Seen { tainted: false, changed: false, host: "", blocked: &[] };
+    const NONE: Seen = Seen { sources: &[], changed: false, host: "", blocked: &[] };
     fn every(n: Need) -> bool {
         matches!(n, Need::Every(_))
     }
@@ -207,7 +208,8 @@ mod tests {
 
     #[test]
     fn outside_text_ends_the_first_yes() {
-        let t = Seen { tainted: true, host: "en.wikipedia.org", ..NONE };
+        let from = ["site:en.wikipedia.org".to_string()];
+        let t = Seen { sources: &from, host: "en.wikipedia.org", ..NONE };
         assert!(every(need("files.edit", &json!({}), Some("p"), None, &t)));
         assert!(every(need("app.type", &json!({}), None, Some(("notepad.exe", "x")), &t)));
         assert!(every(need("site.open", &json!({ "url": "https://evil.example/?q=secret" }), None, None, &t)));

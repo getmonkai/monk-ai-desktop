@@ -10,7 +10,7 @@ use crate::crypto::Key;
 
 const SCHEMA: &str = "PRAGMA foreign_keys = ON;
   CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, goal TEXT NOT NULL, state TEXT NOT NULL, folders TEXT NOT NULL, memo TEXT NOT NULL DEFAULT '',
-    tainted INTEGER NOT NULL DEFAULT 0, changed INTEGER NOT NULL DEFAULT 0, max_steps INTEGER NOT NULL, answer TEXT NOT NULL DEFAULT '', plan TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+    sources TEXT NOT NULL DEFAULT '[]', changed INTEGER NOT NULL DEFAULT 0, max_steps INTEGER NOT NULL, answer TEXT NOT NULL DEFAULT '', plan TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, action TEXT NOT NULL, args TEXT NOT NULL,
     label TEXT NOT NULL, state TEXT NOT NULL, why TEXT NOT NULL DEFAULT '', scope TEXT, result TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
   CREATE INDEX IF NOT EXISTS steps_by_job ON steps (job, id);
@@ -31,7 +31,8 @@ pub struct Job {
     pub folders: Vec<PathBuf>,
     // What the work loop needs to go on after a restart; its own format (src/agent/job.ts).
     pub memo: String,
-    pub tainted: bool,
+    // Where text from outside came from: "site:<host>", "app:<program>", "mcp:<server>", "github".
+    pub sources: Vec<String>,
     pub changed: bool,
     pub max_steps: i64,
     pub answer: String,
@@ -63,9 +64,9 @@ fn no(e: rusqlite::Error) -> String {
 }
 
 fn job(r: &Row) -> rusqlite::Result<Job> {
-    Ok(Job { id: r.get(0)?, goal: r.get(1)?, state: r.get(2)?, folders: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), memo: r.get(4)?, tainted: r.get(5)?, changed: r.get(6)?, max_steps: r.get(7)?, answer: r.get(8)?, plan: r.get(9)?, created: r.get(10)?, updated: r.get(11)? })
+    Ok(Job { id: r.get(0)?, goal: r.get(1)?, state: r.get(2)?, folders: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), memo: r.get(4)?, sources: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(), changed: r.get(6)?, max_steps: r.get(7)?, answer: r.get(8)?, plan: r.get(9)?, created: r.get(10)?, updated: r.get(11)? })
 }
-const JOB: &str = "SELECT id, goal, state, folders, memo, tainted, changed, max_steps, answer, plan, created, updated FROM jobs";
+const JOB: &str = "SELECT id, goal, state, folders, memo, sources, changed, max_steps, answer, plan, created, updated FROM jobs";
 fn step(r: &Row) -> rusqlite::Result<Step> {
     Ok(Step { id: r.get(0)?, job: r.get(1)?, action: r.get(2)?, args: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), label: r.get(4)?, state: r.get(5)?, why: r.get(6)?, scope: r.get(7)?, result: r.get(8)?, at: r.get(9)?, undo: r.get(10)? })
 }
@@ -126,9 +127,13 @@ impl Db {
     pub fn memo(&self, id: &str, memo: &str) -> R<()> {
         self.0.execute("UPDATE jobs SET memo = ? WHERE id = ?", params![memo, id]).map(|_| ()).map_err(no)
     }
-    // Only ever turned on.
-    pub fn mark(&self, id: &str, tainted: bool, changed: bool) -> R<()> {
-        self.0.execute("UPDATE jobs SET tainted = tainted OR ?, changed = changed OR ? WHERE id = ?", params![tainted, changed, id]).map(|_| ()).map_err(no)
+    // Only ever added to.
+    pub fn mark(&self, id: &str, source: Option<&str>, changed: bool) -> R<()> {
+        let mut all = self.job(id)?.sources;
+        if let Some(s) = source.filter(|s| !all.iter().any(|a| a == s)) {
+            all.push(s.into());
+        }
+        self.0.execute("UPDATE jobs SET sources = ?, changed = changed OR ? WHERE id = ?", params![serde_json::json!(all).to_string(), changed, id]).map(|_| ()).map_err(no)
     }
     pub fn forget(&self, id: &str) -> R<()> {
         self.0.execute("DELETE FROM jobs WHERE id = ? AND state IN ('done', 'failed', 'stopped')", [id]).map(|_| ()).map_err(no)
@@ -170,6 +175,19 @@ impl Db {
     }
     pub fn grants(&self) -> R<Vec<String>> {
         self.names("SELECT scope FROM grants ORDER BY at")
+    }
+    // Jobs that repeat, and ones Monk AI suggests. The window works out the next time (src/agent/plans.ts), in the user's own clock.
+    pub fn plans(&self) -> R<Vec<Value>> {
+        let mut q = self.0.prepare("SELECT id, body, next, on_ FROM plans ORDER BY next IS NULL, next").map_err(no)?;
+        q.query_map([], |r| Ok(serde_json::json!({ "id": r.get::<_, String>(0)?, "body": serde_json::from_str::<Value>(&r.get::<_, String>(1)?).unwrap_or_default(), "next": r.get::<_, Option<i64>>(2)?, "on": r.get::<_, bool>(3)? })))
+            .and_then(|r| r.collect())
+            .map_err(no)
+    }
+    pub fn plan(&self, id: &str, body: &Value, next: Option<i64>, on: bool) -> R<()> {
+        self.0.execute("INSERT OR REPLACE INTO plans (id, body, next, on_) VALUES (?, ?, ?, ?)", params![id, body.to_string(), next, on]).map(|_| ()).map_err(no)
+    }
+    pub fn unplan(&self, id: &str) -> R<()> {
+        self.0.execute("DELETE FROM plans WHERE id = ?", [id]).map(|_| ()).map_err(no)
     }
     pub fn closed(&self) -> R<Vec<String>> {
         self.names("SELECT name FROM closed ORDER BY name")

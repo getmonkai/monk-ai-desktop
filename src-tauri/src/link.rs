@@ -224,6 +224,20 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
                 let _ = tx.send(out).await;
             });
         }
+        // Jobs of the agent: seen, added, answered and stopped from the phone (agent/ops.rs says what it may do).
+        Some("agent") => {
+            let (body, shared) = (req["body"].clone(), shared.clone());
+            tokio::spawn(async move {
+                let _work = work;
+                let out = tokio::task::spawn_blocking(move || {
+                    let agent = shared.app.get().and_then(|a| a.try_state::<Arc<crate::agent::Agent>>().map(|s| s.inner().clone())).ok_or("Jobs are not available on this computer.")?;
+                    agent.ask(body["do"].as_str().unwrap_or(""), &body["args"], true)
+                })
+                .await
+                .unwrap_or_else(|_| Err("That did not work.".into()));
+                let _ = tx.send(out.map_or_else(|e| json!({ "error": e }), |v| json!({ "got": v }))).await;
+            });
+        }
         _ => return None,
     }
     Some((key, id.to_string(), rx))

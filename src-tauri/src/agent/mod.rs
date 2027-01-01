@@ -7,6 +7,7 @@ pub mod db;
 pub mod folder;
 pub mod gate;
 pub mod mcp;
+pub mod ops;
 pub mod site;
 pub mod ways;
 
@@ -21,6 +22,10 @@ use gate::{Need, Seen};
 
 const MAX_STEPS: i64 = 60;
 const RESULT_MAX: usize = 12_000;
+// Switches, kept with what the user allowed. All are off until the user turns them on.
+pub const SCREEN: &str = "on:screen";
+pub const PHONE: &str = "on:phone";
+pub const PLANS: &str = "on:plans";
 
 // What a step did. outside: its text was written by someone else. changed: files of the project are different now.
 #[derive(Default, Debug)]
@@ -158,9 +163,15 @@ impl Agent {
             folder = Some(root.display().to_string());
         }
         let app = if ["app.", "apps.", "site."].iter().any(|p| action.starts_with(p)) { self.hands.facts(action, args)? } else { None };
+        if let Some((exe, _)) = &app {
+            args["program"] = json!(exe.to_lowercase());
+        }
+        if ["app.picture", "app.click"].contains(&action) && !self.db().granted(SCREEN)? {
+            return Err("Looking at the screen is switched off.".into());
+        }
         let closed = self.db().closed()?;
         let host = self.hands.host();
-        Ok(gate::need(action, args, folder.as_deref(), app.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), &Seen { tainted: j.tainted, changed: j.changed, host: &host, blocked: &closed }))
+        Ok(gate::need(action, args, folder.as_deref(), app.as_ref().map(|(a, b)| (a.as_str(), b.as_str())), &Seen { sources: &j.sources, changed: j.changed, host: &host, blocked: &closed }))
     }
 
     // The user's answer to a waiting step, from this computer or the phone.
@@ -171,9 +182,11 @@ impl Agent {
         if !self.db().move_step(id, "waiting", to, if yes { "" } else { "The user said no to this step." })? {
             return Err("That was already answered.".into());
         }
-        self.db().set_state(&s.job, "working", (self.now)())?;
+        // One job works at a time: this one goes on after the other.
+        let other = self.db().jobs()?.iter().any(|o| o.id != s.job && o.state == "working");
+        self.db().set_state(&s.job, if other { "paused" } else { "working" }, (self.now)())?;
         if yes {
-            if let Some(scope) = s.scope.as_deref().filter(|_| !j.tainted) {
+            if let Some(scope) = s.scope.as_deref() {
                 self.db().grant(scope, (self.now)())?;
             }
             // The window may have moved on while the question was open: judged once more, and only "no" counts now.
@@ -193,15 +206,23 @@ impl Agent {
         let s = self.db().step(id)?;
         let stop = || self.stopped.lock().unwrap_or_else(|e| e.into_inner()).contains(&j.id);
         let did = if stop() { Err("Stopped.".into()) } else { self.run(j, &s, &stop) };
+        // Read after the step, when a new site is open.
+        let from = match s.action.split('.').next().unwrap_or("") {
+            "app" => s.args["program"].as_str().map(|p| format!("app:{p}")),
+            "site" => Some(format!("site:{}", self.hands.host())),
+            "mcp" => s.args["server"].as_str().map(|m| format!("mcp:{m}")),
+            "github" => Some("github".into()),
+            _ => None,
+        };
         let db = self.db();
         match did {
             Ok(d) => {
-                db.mark(&j.id, d.outside, d.changed)?;
+                db.mark(&j.id, from.as_deref().filter(|_| d.outside), d.changed)?;
                 db.move_step(id, "started", "done", &cut(&d.text))?;
             }
             Err(e) => {
                 // What a page or program said in an error is text from outside too.
-                db.mark(&j.id, ["site.", "app.", "mcp.", "github."].iter().any(|p| s.action.starts_with(p)), false)?;
+                db.mark(&j.id, from.as_deref(), false)?;
                 db.move_step(id, "started", "failed", &cut(&e))?;
             }
         }
@@ -244,6 +265,22 @@ impl Agent {
     }
 }
 
+// For the app itself. A file that does not open under this key is set aside, never deleted, like the synced copy.
+pub fn open(app: &tauri::AppHandle, dir: &Path, key: &crate::crypto::Key) -> Result<Agent, String> {
+    use tauri::Emitter;
+    let file = dir.join("agent.db");
+    let db = match Db::open(&file, key) {
+        Ok(d) => d,
+        Err(_) => {
+            std::fs::rename(&file, dir.join(format!("agent-old-{}.db", crate::now_ms()))).map_err(|e| e.to_string())?;
+            Db::open(&file, key)?
+        }
+    };
+    let ways = ways::Ways { mcp: mcp::Mcp::new(dir.into()), site: site::Site::new(app.clone()) };
+    let app = app.clone();
+    Ok(Agent::new(db, Box::new(ways), Box::new(move |id| drop(app.emit("jobs", id))), crate::now_ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,7 +299,7 @@ mod tests {
         }
         fn go(&self, action: &str, _: &Value, _: Option<&Path>, _: &dyn Fn() -> bool) -> Result<Did, String> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(Did { text: "ok".into(), outside: action == "site.read", ..Default::default() })
+            Ok(Did { text: "ok".into(), outside: ["site.read", "app.look"].contains(&action), ..Default::default() })
         }
     }
     struct Set {
@@ -327,6 +364,46 @@ mod tests {
         assert_eq!(s.a.act(&j, "app.press", &json!({}), "").unwrap().state, "done");
         assert_eq!(s.a.act(&j, "site.read", &json!({}), "").unwrap().state, "done");
         assert_eq!(s.a.act(&j, "app.press", &json!({}), "").unwrap().state, "waiting");
+    }
+
+    #[test]
+    fn reading_a_program_does_not_close_that_program() {
+        let s = set();
+        let j = start(&s);
+        let st = s.a.act(&j, "app.look", &json!({}), "").unwrap();
+        s.a.answer(st.id, true).unwrap();
+        assert_eq!(s.a.db().job(&j).unwrap().sources, ["app:gimp.exe"]);
+        assert_eq!(s.a.act(&j, "app.press", &json!({}), "").unwrap().state, "done");
+        assert_eq!(s.a.act(&j, "files.write", &json!({ "path": "a.txt", "text": "x" }), "").unwrap().why, "This job read text from outside, so Monk AI asks each time.");
+    }
+
+    #[test]
+    fn the_phone_may_only_do_what_it_is_allowed() {
+        let s = set();
+        assert!(s.a.ask("jobs", &json!({}), true).is_err(), "off until switched on");
+        s.a.ask("switch", &json!({ "name": "phone", "on": true }), false).unwrap();
+        for op in ["switch", "act", "takeBack", "close", "begin", "plan", "allowed"] {
+            assert!(s.a.ask(op, &json!({}), true).is_err(), "{op}");
+        }
+        let new = json!({ "goal": "x", "folders": [s.dir] });
+        assert!(s.a.ask("add", &new, true).is_err(), "a folder never picked here");
+        let j = s.a.ask("add", &new, false).unwrap();
+        assert!(s.a.ask("add", &new, true).is_ok());
+        s.a.ask("begin", &json!({ "job": j["id"] }), false).unwrap();
+        let st = s.a.ask("act", &json!({ "job": j["id"], "action": "app.press", "label": "Press Bold" }), false).unwrap();
+        assert_eq!(s.a.ask("jobs", &json!({}), true).unwrap().as_array().unwrap().iter().filter(|j| j["asks"]["label"] == "Press Bold").count(), 1);
+        assert_eq!(s.a.ask("answer", &json!({ "step": st["id"], "yes": true }), true).unwrap()["state"], "done");
+        assert!(s.a.ask("act", &json!({ "job": j["id"], "action": "app.click" }), false).unwrap()["result"].as_str().unwrap().contains("switched off"));
+        s.a.ask("stop", &json!({}), true).unwrap();
+        assert_eq!(s.a.ask("job", &json!({ "job": j["id"] }), true).unwrap()["job"]["state"], "stopped");
+    }
+
+    #[test]
+    fn a_suggestion_becomes_a_job_once() {
+        let s = set();
+        s.a.ask("plan", &json!({ "id": "p", "body": { "goal": "tidy", "folders": [s.dir], "suggested": true }, "on": false }), false).unwrap();
+        assert_eq!(s.a.ask("plan.pick", &json!({ "id": "p" }), false).unwrap()["goal"], "tidy");
+        assert!(s.a.ask("plan.pick", &json!({ "id": "p" }), false).is_err());
     }
 
     #[test]
