@@ -55,8 +55,7 @@ fn address(s: &str) -> Result<Url, String> {
     Ok(u)
 }
 
-// Why the window may not go there. shortcut: by name only, so a public name that points at a private address gets through,
-// and so do a page's own requests for its parts. Filter at the network level if that is ever not enough.
+// Why the window may not go there, by its name. Where the name points is checked at the connection itself (proxy.rs).
 fn refuses(u: &Url, closed: &[String]) -> Option<&'static str> {
     if u.scheme() == "about" && ["blank", "srcdoc"].contains(&u.path()) {
         return None;
@@ -217,6 +216,27 @@ fn shorten(page: &Value, url: &str, find: &str, from: usize, max: usize) -> Stri
     out
 }
 
+// show() also makes a window the active one, and with Monk AI in front that takes the keyboard from the user.
+fn show_quietly(w: &WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+        let h = w.hwnd().map_err(|e| e.to_string())?;
+        unsafe { ShowWindow(h.0 as _, SW_SHOWNOACTIVATE) };
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    w.show().map_err(|e| e.to_string())
+}
+
+// The user really went to it. Windows also reports a focus that only Monk AI itself knows about.
+fn in_front(_w: &WebviewWindow) -> bool {
+    #[cfg(windows)]
+    return _w.hwnd().is_ok_and(|h| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize == h.0 as isize);
+    #[cfg(not(windows))]
+    true
+}
+
 impl Site {
     // data_dir: the app's data folder (MONK_DATA_DIR in a test copy), as lib.rs has it. The sign-ins are kept under it.
     pub fn new(app: AppHandle, data_dir: PathBuf) -> Site {
@@ -305,14 +325,18 @@ impl Site {
         let (closed, loading, refused) = (self.closed.clone(), self.loading.clone(), self.refused.clone());
         let (app, closed_new, done, opening) = (self.app.clone(), self.closed.clone(), self.loading.clone(), self.loading.clone());
         let download = (self.refused.clone(), self.loading.clone());
+        let port = super::proxy::port()?;
         let b = WebviewWindowBuilder::new(&self.app, LABEL, WebviewUrl::External(url))
             .title("Monk AI browser")
             // Wide enough that sites show their full layout, search boxes included.
             .inner_size(1280.0, 850.0)
-            // Outside the screen, so nothing pops up while a job works. A click on it in the taskbar brings it in, to sign in.
-            .position(AWAY, AWAY)
+            // It is shown only after it was moved off the screen, below.
+            .visible(false)
             // The user may be typing somewhere else while a job works.
             .focused(false)
+            // Windows itself gave it the keyboard when no other window of Monk AI was open (seen 2027-01-01). Now only a click
+            // in the taskbar can.
+            .focusable(false)
             .data_directory(self.dir.clone())
             .initialization_script(SCRIPT.replace("__KEY__", &self.key))
             .on_navigation(move |u| match refuses(u, &lock(&closed)) {
@@ -358,6 +382,13 @@ impl Site {
                 *response.status_mut() = tauri::http::StatusCode::FORBIDDEN;
                 *response.body_mut() = Cow::Borrowed(&[]);
             });
+        // These replace the ones wry sets, so its own stand first. Without the third, addresses of this computer skip the proxy.
+        #[cfg(windows)]
+        let b = b.additional_browser_args(&format!(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+        ));
+        #[cfg(not(windows))]
+        let b = b.proxy_url(Url::parse(&format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?);
         // macOS keeps website data by identifier, not by folder (macOS 14 and later).
         #[cfg(target_os = "macos")]
         let b = b.profile_identifier(*b"monk-ai-browser1");
@@ -367,10 +398,22 @@ impl Site {
         w.on_window_event(move |e| {
             match e {
                 WindowEvent::CloseRequested { .. } => drop(closing.destroy()),
-                WindowEvent::Focused(true) if closing.outer_position().is_ok_and(|p| p.x < -10_000) => drop(closing.center()),
+                WindowEvent::Focused(true) if in_front(&closing) && closing.outer_position().is_ok_and(|p| p.x < -10_000) => {
+                    let _ = closing.set_focusable(true);
+                    let _ = closing.show();
+                    let _ = closing.center();
+                }
                 _ => {}
             }
         });
+        // Outside the screen, so nothing pops up while a job works. A click on it in the taskbar brings it in, to sign in.
+        // Not with position() above: a place on no screen is ignored there, and the window came up in view (2027-01-01).
+        let away = w.set_position(tauri::LogicalPosition::new(AWAY, AWAY)).is_ok() && w.outer_position().is_ok_and(|p| p.x < -10_000);
+        if !away {
+            let _ = w.destroy();
+            return Err("The Monk AI browser could not stay off the screen, so it was not opened.".into());
+        }
+        show_quietly(&w)?;
         Ok(w)
     }
 

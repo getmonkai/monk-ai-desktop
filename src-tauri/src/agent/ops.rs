@@ -58,6 +58,9 @@ impl Agent {
                 let folders: Vec<PathBuf> = serde_json::from_value(a["folders"].clone()).unwrap_or_default();
                 // The phone may use folders that were picked on this computer before, and no others.
                 if phone {
+                    if !s("chat").is_empty() && !self.db().granted(super::CHATS)? {
+                        return Err("Jobs in chats are switched off on the computer.".into());
+                    }
                     let known: Vec<PathBuf> = self.db().jobs()?.into_iter().flat_map(|j| j.folders).collect();
                     if folders.iter().any(|f| !known.contains(f)) {
                         return Err("Pick that folder on the computer once first.".into());

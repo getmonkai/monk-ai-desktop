@@ -8,6 +8,7 @@ pub mod folder;
 pub mod gate;
 pub mod mcp;
 pub mod ops;
+mod proxy;
 pub mod site;
 #[cfg(windows)]
 pub mod space;
@@ -71,6 +72,27 @@ pub struct Agent {
 
 fn cut(s: &str) -> String {
     if s.chars().count() <= RESULT_MAX { s.into() } else { format!("{}\n[Cut here.]", s.chars().take(RESULT_MAX).collect::<String>()) }
+}
+
+// The words on the card come from the real button, never from what the model or a page says it is.
+fn said(action: &str, args: &Value, host: &str) -> Option<String> {
+    let t = |k: &str, n: usize| args[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect::<String>();
+    args["name"].as_str()?;
+    let name = if t("name", 80).is_empty() { "something without a name".to_string() } else { format!("“{}”", t("name", 80)) };
+    let thing = format!("{} {name}", t("kind", 20)).trim().to_string();
+    let program = t("program", 40).trim_end_matches(".exe").to_string();
+    let place = match (action.starts_with("site."), program.is_empty(), host.is_empty()) {
+        (true, _, false) => format!(" on {host}"),
+        (false, false, _) => format!(" in {program}"),
+        _ => String::new(),
+    };
+    match action {
+        "app.press" | "site.press" => Some(format!("Press {thing}{place}")),
+        "app.type" | "site.type" => Some(format!("Type “{}” into {thing}{place}", t("text", 60))),
+        "app.key" => Some(format!("Press the key {}{place}", t("name", 40))),
+        "app.click" => Some(format!("Click {thing}{place}")),
+        _ => None,
+    }
 }
 
 impl Agent {
@@ -165,7 +187,8 @@ impl Agent {
             Need::Every(w) => ("waiting", *w, None),
             Need::Never(w) => ("failed", *w, None),
         };
-        let id = self.db().add_step(job, action, &args, label, state, why, scope, now)?;
+        let label = said(action, &args, &self.hands.host()).unwrap_or_else(|| label.to_string());
+        let id = self.db().add_step(job, action, &args, &label, state, why, scope, now)?;
         match state {
             "started" => self.carry_out(&j, id)?,
             "waiting" => {
@@ -260,12 +283,19 @@ impl Agent {
             "mcp" => s.args["server"].as_str().map(|m| format!("mcp:{m}")),
             "github" => Some("github".into()),
             "cmd" => Some("cmd".into()),
+            "files" if did.is_ok() => Some(gate::FILES.into()),
             _ => None,
         };
         let db = self.db();
         match did {
             Ok(d) => {
                 db.mark(&j.id, from.as_deref().filter(|_| d.outside), d.changed)?;
+                // The project is different now, so an earlier yes to run its tests is over, for later jobs too.
+                if d.changed {
+                    for f in &j.folders {
+                        db.take_back(&format!("test:{}", f.display()))?;
+                    }
+                }
                 db.move_step(id, "started", "done", &cut(&d.text))?;
             }
             Err(e) => {
@@ -282,6 +312,7 @@ impl Agent {
         let n = |k: &str, d: u64| s.args[k].as_u64().or_else(|| t(k).parse().ok()).unwrap_or(d) as usize;
         let p = PathBuf::from(t("path"));
         let read = |text: String| Ok(Did { text, ..Default::default() });
+        let words = |text: String| Ok(Did { text, outside: true, ..Default::default() });
         let plan = match s.action.as_str() {
             "folder.use" => {
                 // The newest one first: names without a folder are looked up there.
@@ -304,8 +335,8 @@ impl Agent {
                 return read("Made the folder.".into());
             }
             "files.list" => return read(folder::list(&p)?),
-            "files.search" => return read(folder::search(&p, t("query"))?),
-            "files.read" => return read(folder::read(&p, n("from", 1), n("lines", 200).min(400))?),
+            "files.search" => return words(folder::search(&p, t("query"))?),
+            "files.read" => return words(folder::read(&p, n("from", 1), n("lines", 200).min(400))?),
             "files.write" => folder::plan_write(&p, t("text"))?,
             "files.add" => folder::plan_add(&p, t("text"))?,
             "files.edit" => folder::plan_edit(&p, t("old"), t("new"))?,
@@ -447,6 +478,16 @@ mod tests {
     }
 
     #[test]
+    fn the_card_names_the_real_button() {
+        let a = json!({ "name": "Buy  now", "kind": "button", "program": "shop.exe", "text": "hi" });
+        assert_eq!(said("app.press", &a, "").unwrap(), "Press button “Buy now” in shop");
+        assert_eq!(said("site.press", &a, "shop.org").unwrap(), "Press button “Buy now” on shop.org");
+        assert_eq!(said("app.type", &a, "").unwrap(), "Type “hi” into button “Buy now” in shop");
+        assert_eq!(said("app.click", &json!({ "name": "" }), "").unwrap(), "Click something without a name");
+        assert_eq!(said("files.write", &a, ""), None);
+    }
+
+    #[test]
     fn the_phone_may_only_do_what_it_is_allowed() {
         let s = set();
         assert!(s.a.ask("jobs", &json!({}), true).is_err(), "off until switched on");
@@ -460,7 +501,7 @@ mod tests {
         assert!(s.a.ask("add", &new, true).is_ok());
         s.a.ask("begin", &json!({ "job": j["id"] }), false).unwrap();
         let st = s.a.ask("act", &json!({ "job": j["id"], "action": "app.press", "label": "Press Bold" }), false).unwrap();
-        assert_eq!(s.a.ask("jobs", &json!({}), true).unwrap().as_array().unwrap().iter().filter(|j| j["asks"]["label"] == "Press Bold").count(), 1);
+        assert_eq!(s.a.ask("jobs", &json!({}), true).unwrap().as_array().unwrap().iter().filter(|j| j["asks"]["label"].as_str().is_some_and(|l| l.starts_with("Press") && l.contains("Bold"))).count(), 1);
         assert_eq!(s.a.ask("answer", &json!({ "step": st["id"], "yes": true }), true).unwrap()["state"], "done");
         assert!(s.a.ask("act", &json!({ "job": j["id"], "action": "app.click" }), false).unwrap()["result"].as_str().unwrap().contains("switched off"));
         s.a.ask("stop", &json!({}), true).unwrap();

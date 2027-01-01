@@ -12,6 +12,9 @@ pub enum Need {
 }
 
 // sources: the places whose text the job read, written by someone else. changed: it changed a file, so running the project runs its own code.
+// A file can be a download with orders in it: after one is read, tools and sites ask each time, and other files do not.
+pub const FILES: &str = "files";
+
 pub struct Seen<'a> {
     pub sources: &'a [String],
     pub changed: bool,
@@ -22,12 +25,15 @@ pub struct Seen<'a> {
 
 // shortcut: English button names only; a button in another language that is not on this list counts as a normal one. Add the
 // languages of the app's users before this is switched on for them.
-const RISKY: [&str; 44] = [
+const RISKY: [&str; 50] = [
     "send", "post", "publish", "buy", "pay", "purchase", "order", "checkout", "subscribe", "donate", "transfer", "delete", "remove", "erase", "format", "reset", "uninstall", "install", "update", "sign", "log", "login", "submit", "confirm", "agree", "accept", "allow", "authorize", "approve", "share", "upload",
     "invite", "reply", "call", "empty", "discard", "overwrite", "replace", "restart", "shut", "merge", "release", "yes", "book",
+    "save", "run", "enable", "ok", "continue", "apply",
 ];
-const TERMINALS: [&str; 20] = [
+// Programs that run what is typed into them.
+const TERMINALS: [&str; 42] = [
     "cmd", "powershell", "powershell_ise", "pwsh", "windowsterminal", "wt", "conhost", "openconsole", "bash", "wsl", "mintty", "terminal", "iterm2", "gnome-terminal", "konsole", "xterm", "alacritty", "kitty", "regedit", "mmc",
+    "conemu64", "conemu", "tabby", "hyper", "wezterm-gui", "putty", "pythonw", "python", "taskmgr", "code", "cursor", "devenv", "idea64", "pycharm64", "webstorm64", "rider64", "clion64", "goland64", "phpstorm64", "studio64", "rustrover64", "sublime_text",
 ];
 const SECRETS: [&str; 13] = ["1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "nordpass", "protonpass", "enpass", "credentialuibroker", "consent", "securityhealthsystray", "keychain access"];
 const BROWSERS: [&str; 11] = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "safari", "chromium", "iexplore", "zen"];
@@ -50,6 +56,25 @@ pub fn risky(name: &str) -> bool {
     let w = words(name);
     // Without a name nobody can say what it does.
     w.is_empty() || w.iter().any(|x| RISKY.contains(&x.as_str()))
+}
+
+// "deleteFile" is two words.
+fn split_camel(s: &str) -> String {
+    let mut out = String::new();
+    let mut low = false;
+    for c in s.chars() {
+        if c.is_uppercase() && low {
+            out.push(' ');
+        }
+        low = c.is_lowercase() || c.is_ascii_digit();
+        out.push(c);
+    }
+    out
+}
+
+// Looking at the clipboard shows what the user copied, and copying replaces it.
+fn clipboard(name: &str) -> bool {
+    words(name).iter().any(|w| ["copy", "cut", "paste", "clipboard"].contains(&w.as_str()))
 }
 
 fn bankish(s: &str) -> bool {
@@ -148,7 +173,10 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
                 "app.press" if s("kind") == "password" => Need::Never("Password boxes are closed to jobs."),
                 "app.type" if s("kind") == "password" => Need::Never("Password boxes are closed to jobs."),
                 "app.click" => Need::Every("A click on a picture can land on anything."),
-                "app.press" if risky(s("name")) => Need::Every("This button can send, buy, delete or change something."),
+                "app.press" if clipboard(s("name")) => Need::Never("Copy and paste are closed to jobs, because the clipboard is yours. Type the text instead."),
+                // A window to open or save a file reaches every folder, also ones that were not picked.
+                "app.press" | "app.type" if args["dialog"] == true => Need::Every("This is a dialog, which can open, save or change something."),
+                "app.press" if risky(s("name")) || words(s("name")).contains(&"open".to_string()) => Need::Every("This button can send, buy, delete or change something."),
                 "app.key" => Need::Every("A key can send or delete something."),
                 "app.press" | "app.type" if browser => Need::Every("This browser is signed in as you."),
                 _ => Need::Once(format!("app:{exe}")),
@@ -170,8 +198,8 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
                 "site.press" if risky(s("name")) => Need::Every("This button can send, buy, delete or change something."),
                 // Back is a page this job already opened.
                 "site.read" | "site.back" => Need::Free,
-                // Going on within the site that is open; the address itself could carry private things anywhere else.
-                "site.open" | "site.press" if host == seen.host && link.as_ref().is_none_or(|l| *l == host) && !s("url").contains('?') => Need::Once(format!("site:{host}")),
+                // Going on by a link within the site that is open. An address the model wrote could carry private things, also to this site.
+                "site.press" if host == seen.host && link.as_ref().is_none_or(|l| *l == host) && !s("url").contains('?') => Need::Once(format!("site:{host}")),
                 _ if !seen.sources.is_empty() => Need::Every("It sends something to a site after this job read text from outside."),
                 _ => Need::Once(format!("site:{host}")),
             }
@@ -180,7 +208,7 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
             let (server, tool) = (s("server"), s("tool"));
             if server.is_empty() || tool.is_empty() {
                 Need::Never("That tool does not exist.")
-            } else if risky(tool) || words(tool).iter().any(|w| ["execute", "exec", "run", "eval", "code", "script", "python", "shell", "command"].contains(&w.as_str())) {
+            } else if risky(&split_camel(tool)) || words(&split_camel(tool)).iter().any(|w| ["write", "drop", "kill", "execute", "exec", "run", "eval", "code", "script", "python", "shell", "command"].contains(&w.as_str())) {
                 Need::Every("This tool can run code, or send or delete something.")
             } else {
                 Need::Once(format!("mcp:{server}:{tool}"))
@@ -191,7 +219,7 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
     match n {
         // Text from outside can try to give orders, so an earlier yes does not count any more. Reading on in the open site does.
         // Going on in the program or site the text came from is fine, and so is looking.
-        Need::Once(ref scope) if action != "app.look" && seen.sources.iter().any(|s| scope != s && !scope.starts_with(&format!("{s}:"))) => Need::Every("This job read text from outside, so Monk AI asks each time."),
+        Need::Once(ref scope) if action != "app.look" && seen.sources.iter().any(|s| if s == FILES { scope.starts_with("mcp:") } else { scope != s && !scope.starts_with(&format!("{s}:")) }) => Need::Every("This job read text from outside, so Monk AI asks each time."),
         n => n,
     }
 }
@@ -250,6 +278,27 @@ mod tests {
         assert!(every(need("site.type", &json!({ "name": "Search" }), None, None, &t)));
         assert_eq!(need("site.press", &json!({ "name": "History" }), None, None, &t), Need::Once("site:en.wikipedia.org".into()));
         assert_eq!(need("files.read", &json!({}), Some("p"), None, &t), Need::Free);
+    }
+
+    #[test]
+    fn what_the_security_review_found() {
+        let on = |action: &str, args: Value| need(action, &args, None, Some(("notepad.exe", "x")), &NONE);
+        // The file window reaches every folder.
+        assert!(every(on("app.type", json!({ "name": "File name:", "dialog": true }))));
+        assert!(every(on("app.press", json!({ "name": "Startup", "dialog": true }))));
+        assert!(every(on("app.press", json!({ "name": "Enable Content" }))));
+        assert!(never(on("app.press", json!({ "name": "Paste" }))));
+        assert!(never(need("app.look", &json!({}), None, Some(("Code.exe", "x")), &NONE)));
+        // A page cannot have the model carry text out in an address.
+        let t = Seen { host: "evil.org", sources: &["site:evil.org".to_string()], ..NONE };
+        assert!(every(need("site.open", &json!({ "url": "https://evil.org/my-secret" }), None, None, &t)));
+        let f = Seen { sources: &[FILES.to_string()], host: "a.org", ..NONE };
+        assert_eq!(need("files.edit", &json!({}), Some("p"), None, &f), Need::Once("edit:p".into()));
+        assert!(every(need("site.open", &json!({ "url": "https://a.org/" }), None, None, &f)));
+        assert!(every(need("mcp.call", &json!({ "server": "x", "tool": "get" }), None, None, &f)));
+        for tool in ["deleteFile", "writeFile", "write_file", "runSQL"] {
+            assert!(every(need("mcp.call", &json!({ "server": "x", "tool": tool }), None, None, &NONE)), "{tool}");
+        }
     }
 
     #[test]
