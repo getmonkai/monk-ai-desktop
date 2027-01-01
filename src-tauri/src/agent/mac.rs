@@ -192,8 +192,9 @@ fn front() -> i32 {
     }
     pid
 }
-fn hidden(pid: i32) -> bool {
-    program(pid).and_then(|a| yes(&a, "AXHidden")).unwrap_or(false)
+// None: the program does not say.
+fn hidden(pid: i32) -> Option<bool> {
+    program(pid).and_then(|a| yes(&a, "AXHidden"))
 }
 
 fn trusted() -> Res<()> {
@@ -223,6 +224,15 @@ struct Ours {
     name: String,
     exe: String,
     file: String,
+    // How the last step left it: hidden, and in front.
+    left: (bool, bool),
+}
+impl Ours {
+    // Hidden before and not any more, or in front now: the user took it over, such as by a click in the Dock. From then on it
+    // is theirs, and it is not closed at the end either.
+    fn taken_over(&self) -> bool {
+        (self.left.0 && hidden(self.pid) == Some(false)) || (!self.left.1 && front() == self.pid)
+    }
 }
 // A window keeps its number for as long as it is open, and so does each element in it.
 struct Seen {
@@ -360,8 +370,7 @@ fn window(args: &Value) -> Res<Win> {
     let id = num(args, "window")? as isize;
     let (pid, el) = state().windows.iter().find(|w| w.id == id).map(|w| (w.pid, w.el.clone())).ok_or_else(none)?;
     let o = ours().into_iter().find(|o| o.pid == pid).ok_or_else(none)?;
-    // In front means that the user took it over, such as by a click in the Dock. From then on it is theirs, also at the end.
-    if front() == pid {
+    if o.taken_over() {
         state().forget(pid);
         return Err(taken(&o.name));
     }
@@ -403,12 +412,19 @@ fn keep_back(pid: i32, was_hidden: bool) -> Res<()> {
         state().forget(pid);
         return Err("That came up on your screen instead of in the background, so Monk AI closed it again. Do it another way.".into());
     }
-    if was_hidden && !hidden(pid) {
+    if was_hidden && hidden(pid) == Some(false) {
         if let Some(a) = program(pid) {
             set(&a, "AXHidden", unsafe { kCFBooleanTrue });
         }
     }
     Ok(())
+}
+// The end of a step: whatever is different at the next one was the user.
+fn leave(pid: i32) {
+    let now = (hidden(pid) == Some(true), front() == pid);
+    if let Some(o) = state().ours.iter_mut().find(|o| o.pid == pid) {
+        o.left = now;
+    }
 }
 
 // ---- What a window offers
@@ -566,8 +582,9 @@ fn menus(c: &Call, pid: i32) -> Res<Vec<Part>> {
         while let Some((el, path)) = next.pop() {
             c.check()?;
             let title = string(&el, "AXTitle");
-            let inside: Vec<Cf> = kids(&el).iter().filter(|k| string(k, "AXRole") == "AXMenu").flat_map(kids).collect();
-            if inside.is_empty() {
+            // One that holds a menu would open it on the screen, also while that menu is still empty.
+            let inner: Vec<Cf> = kids(&el).into_iter().filter(|k| string(k, "AXRole") == "AXMenu").collect();
+            if inner.is_empty() {
                 out.extend(menu_item(&el, &path));
                 continue;
             }
@@ -576,7 +593,7 @@ fn menus(c: &Call, pid: i32) -> Res<Vec<Part>> {
                 continue;
             }
             let path: Vec<String> = path.into_iter().chain([title]).collect();
-            next.extend(inside.into_iter().rev().map(|k| (k, path.clone())));
+            next.extend(inner.iter().flat_map(kids).collect::<Vec<_>>().into_iter().rev().map(|k| (k, path.clone())));
         }
     }
     Ok(out)
@@ -619,6 +636,7 @@ fn find(w: &Win, n: i64) -> Res<Part> {
     let item = usize::try_from(n - 1).ok().and_then(|i| state().windows.iter().find(|x| x.id == w.id)?.items.get(i).cloned());
     let Some(item) = item else { return Err("There is no such number. Use app.look on this window first.".into()) };
     let p = match &item.path {
+        Some(_) if kids(&item.el).iter().any(|k| string(k, "AXRole") == "AXMenu") => None,
         Some(path) => menu_item(&item.el, path),
         None => describe(&item.el).0.into_iter().find(|p| p.usable),
     };
@@ -769,15 +787,17 @@ fn free(app: &App) -> Res<()> {
     if all.to_vec().iter().any(|a| !a.isTerminated() && !ours.contains(&a.processIdentifier())) { Err(taken(&app.name)) } else { Ok(()) }
 }
 
-fn launch(app: &App) -> Res<i32> {
+fn launch(app: &App, id: &str) -> Res<i32> {
     let how = NSWorkspaceOpenConfiguration::configuration();
     how.setActivates(false);
     how.setHides(true);
     how.setAddsToRecentItems(false);
     how.setCreatesNewApplicationInstance(true);
     how.setPromptsUserIfNeeded(false);
-    // Without the windows the user had open in it the last time.
-    how.setArguments(&NSArray::from_retained_slice(&[NSString::from_str("-ApplePersistenceIgnoreState"), NSString::from_str("YES")]));
+    // Without the windows the user had open in it the last time. Others than Apple's could take the words for files to open.
+    if id.starts_with("com.apple.") {
+        how.setArguments(&NSArray::from_retained_slice(&[NSString::from_str("-ApplePersistenceIgnoreState"), NSString::from_str("YES")]));
+    }
     let (tx, rx) = mpsc::channel();
     let it = app.clone();
     // It is ours from here on, also when nobody waits for it any more.
@@ -785,7 +805,7 @@ fn launch(app: &App) -> Res<i32> {
         let pid = unsafe { a.as_ref() }.map(|a| a.processIdentifier()).filter(|p| *p > 0);
         if let Some((pid, since)) = pid.and_then(|p| Some((p, start_of(p)?))) {
             let mut s = state();
-            s.ours.push(Ours { pid, since, name: it.name.clone(), exe: it.exe.clone(), file: it.file.clone() });
+            s.ours.push(Ours { pid, since, name: it.name.clone(), exe: it.exe.clone(), file: it.file.clone(), left: (true, false) });
             s.tell();
         }
         let _ = tx.send(pid);
@@ -806,13 +826,17 @@ fn open(c: &Call, args: &Value) -> Res<Did> {
     if gate::closed_app(&app.exe, &app.name, &[]).is_some() {
         return Err("That program is closed to jobs.".into());
     }
-    free(&app)?;
     let open = ours().into_iter().find(|o| o.file == app.file);
+    if let Some(o) = open.as_ref().filter(|o| o.taken_over()) {
+        state().forget(o.pid);
+        return Err(taken(&name));
+    }
+    free(&app)?;
     let pid = match &open {
         Some(o) => o.pid,
         None => {
             c.act()?;
-            launch(&app)?
+            launch(&app, &id)?
         }
     };
     let start = Instant::now();
@@ -826,6 +850,14 @@ fn open(c: &Call, args: &Value) -> Res<Did> {
         }
         c.sleep(100)?;
     };
+    if open.is_none() {
+        // Many come forward together with their first window.
+        for _ in 0..20 {
+            keep_back(pid, true)?;
+            c.sleep(50)?;
+        }
+    }
+    leave(pid);
     let Some((id, title)) = found else { return Ok(Did { text: format!("{name} was started, but no window showed up yet. Use apps.list."), ..Default::default() }) };
     if gate::closed_app(&app.exe, &title, &[]).is_some() {
         return Ok(Did { text: format!("{name} was opened, but its window is closed to jobs."), ..Default::default() });
@@ -840,9 +872,8 @@ pub fn close() -> Vec<String> {
         return vec![];
     }
     run(&|| false, 30, |_| {
-        let in_front = front();
         for o in ours() {
-            if o.pid == in_front {
+            if o.taken_over() {
                 state().forget(o.pid);
                 continue;
             }
@@ -902,7 +933,7 @@ fn ids(pid: i32) -> Vec<(isize, String)> {
     ours().iter().find(|o| o.pid == pid).map(open_windows).unwrap_or_default()
 }
 fn before(c: &Call, w: &Win) -> Res<Before> {
-    Ok(Before { lines: snapshot(c, &w.el)?.into_iter().map(|p| p.line).collect(), windows: ids(w.pid).into_iter().map(|x| x.0).collect(), hidden: hidden(w.pid) })
+    Ok(Before { lines: snapshot(c, &w.el)?.into_iter().map(|p| p.line).collect(), windows: ids(w.pid).into_iter().map(|x| x.0).collect(), hidden: hidden(w.pid) == Some(true) })
 }
 
 // Waits until the window holds still (3 s at most) and says what is different.
@@ -927,6 +958,7 @@ fn changes(c: &Call, w: &Win, old: &Before) -> Res<String> {
             break;
         }
     }
+    leave(w.pid);
     let new: Vec<(isize, String)> = ids(w.pid).into_iter().filter(|(id, t)| !old.windows.contains(id) && gate::closed_app(&w.exe, t, &[]).is_none()).collect();
     Ok(difference(&new, closed(), &old.lines, &last, |i| shown_line(w, &parts[i])))
 }
@@ -966,13 +998,14 @@ fn type_text(c: &Call, args: &Value) -> Res<Did> {
     }
     let value = || attr(&p.el, "AXValue").and_then(|v| v.string());
     let want = if add { format!("{}{text}", plain(&value().unwrap_or_default())) } else { text };
-    let was_hidden = hidden(w.pid);
+    let was_hidden = hidden(w.pid) == Some(true);
     c.act()?;
     if set(&p.el, "AXValue", Cf::text(&want).0) != 0 {
         return Err("The program did not take that.".into());
     }
     c.sleep(250)?;
     keep_back(w.pid, was_hidden)?;
+    leave(w.pid);
     done(typed(value(), &want))
 }
 
@@ -1036,7 +1069,7 @@ mod tests {
         println!("{paste}");
         assert!(act("app.key", json!({ "window": w, "key": "enter" })).is_err());
         for o in ours() {
-            println!("{}: hidden {}, on screen {}", o.name, hidden(o.pid), on_screen(o.pid));
+            println!("{}: hidden {:?}, on screen {}", o.name, hidden(o.pid), on_screen(o.pid));
         }
         assert_eq!(front(), was);
         println!("closed, left open: {:?}", close());
