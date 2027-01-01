@@ -127,18 +127,37 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
         }
         // The other way: what is written here, until the phone hangs up or is unpaired.
         Some("live.watch") => {
+            use tokio::time::{Duration, Instant};
             let (mut news, shared) = (shared.live.subscribe(), shared.clone());
+            // Away from home the phone asks for the newest text this often at most, to spare its mobile data.
+            let gap = Duration::from_millis(req["body"]["gap"].as_u64().unwrap_or(0).min(2_000));
             tokio::spawn(async move {
+                // iOS holds back the first half kilobyte of an answer, and a single "news" line with it.
+                let mut line = json!({ "beat": true, "pad": " ".repeat(600) });
+                let (mut held, mut next): (Option<Value>, Instant) = (None, Instant::now());
                 loop {
-                    let line = match tokio::time::timeout(std::time::Duration::from_secs(20), news.recv()).await {
-                        Ok(Ok(v)) => v,
-                        // It fell behind: the next one has the whole text again.
-                        Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-                        Ok(Err(_)) => break,
-                        Err(_) => json!({ "beat": true }),
-                    };
                     if *shared.key.lock().await != key || tx.send(line).await.is_err() {
                         break;
+                    }
+                    line = loop {
+                        let wait = if held.is_some() { next } else { Instant::now() + Duration::from_secs(20) };
+                        match tokio::time::timeout_at(wait, news.recv()).await {
+                            Ok(Ok(v)) if v["text"].is_string() && Instant::now() < next => held = Some(v),
+                            Ok(Ok(v)) => {
+                                // The end of a reply, or a newer text, makes the held one old.
+                                if v["chat"].is_string() {
+                                    held = None;
+                                }
+                                break v;
+                            }
+                            // It fell behind and may have missed news; the next text is whole again.
+                            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => break json!({ "news": true }),
+                            Ok(Err(_)) => return,
+                            Err(_) => break held.take().unwrap_or_else(|| json!({ "beat": true })),
+                        }
+                    };
+                    if line["text"].is_string() {
+                        next = Instant::now() + gap;
                     }
                 }
             });
@@ -170,6 +189,10 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
                             if let Some(end) = lines.last_mut().filter(|l| l["done"] == true) {
                                 end["phoneHas"] = json!(crate::mirror::version(&p));
                                 end["live"] = json!(true);
+                                // Where it is now: a laptop gets another address on another network.
+                                if let Ok(ip) = local_ip_address::local_ip() {
+                                    end["host"] = json!(ip.to_string());
+                                }
                                 end["usage"] = crate::phone::own_usage(&p);
                             }
                             took
@@ -466,12 +489,32 @@ mod tests {
         let shared = crate::tests::shared(key);
         let ask = |id: &str| crypto::seal(&key, json!({ "id": id, "t": now_ms(), "op": "live.watch", "body": {} }).to_string().as_bytes());
         let (_, _, mut rx) = answer(&shared, &ask("a")).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap()["beat"], true);
         shared.live.send(json!({ "chat": "c1", "text": "Hel" })).unwrap();
         assert_eq!(rx.recv().await.unwrap(), json!({ "chat": "c1", "text": "Hel" }));
         *shared.key.lock().await = [8u8; 32];
         shared.live.send(json!({ "chat": "c1", "text": "Hello" })).unwrap();
         assert!(rx.recv().await.is_none());
         assert!(answer(&shared, &ask("b")).await.is_none());
+    }
+    #[tokio::test]
+    async fn a_phone_away_from_home_gets_the_newest_text_now_and_then_and_never_misses_the_end() {
+        let key = [7u8; 32];
+        let shared = crate::tests::shared(key);
+        let ask = crypto::seal(&key, json!({ "id": "a", "t": now_ms(), "op": "live.watch", "body": { "gap": 100 } }).to_string().as_bytes());
+        let (_, _, mut rx) = answer(&shared, &ask).await.unwrap();
+        rx.recv().await.unwrap();
+        for n in 1..=5 {
+            shared.live.send(json!({ "chat": "c1", "text": "x".repeat(n) })).unwrap();
+        }
+        assert_eq!(rx.recv().await.unwrap()["text"], "x");
+        assert_eq!(rx.recv().await.unwrap()["text"], "xxxxx");
+        shared.live.send(json!({ "chat": "c1", "text": "xxxxxx" })).unwrap();
+        shared.live.send(json!({ "news": true })).unwrap();
+        shared.live.send(json!({ "chat": "c1", "text": null })).unwrap();
+        assert_eq!(rx.recv().await.unwrap()["news"], true);
+        assert!(rx.recv().await.unwrap()["text"].is_null());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv()).await.is_err());
     }
 
     fn recs(n: usize) -> Value {
