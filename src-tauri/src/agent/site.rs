@@ -424,7 +424,13 @@ impl Site {
                 // Only a jump inside the page keeps the same document.
                 let page = |u: &Url| u.as_str().split('#').next().unwrap_or("").to_string();
                 let fresh = old.as_ref().is_some_and(|(u, _)| url.fragment().is_none() || page(u) != page(&url));
+                let jump = old.is_some() && !fresh;
                 let w = self.open(url)?;
+                if jump {
+                    // Moving inside a page never reports "loaded".
+                    std::thread::sleep(Duration::from_millis(300));
+                    self.loading.store(false, SeqCst);
+                }
                 self.settle(&w, &old.map_or(Value::Null, |o| o.1), fresh, Duration::from_secs(20), stop)?;
                 w
             }
