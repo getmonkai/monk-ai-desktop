@@ -207,8 +207,30 @@ pub struct Plan {
 
 pub fn plan_write(p: &Path, text: &str) -> Result<Plan, String> {
     let before = now(p)?;
-    let said = if before.is_some() { "Saved the file." } else { "Made the file." };
-    Ok(Plan { keep: vec![Before { path: p.into(), before, after: Some(hash(text.as_bytes())) }], write: vec![(p.into(), Some(text.as_bytes().to_vec()))], said: said.into() })
+    let said = match &before {
+        Some(b) => format!("Saved the file.{}", told(&String::from_utf8_lossy(b), text)),
+        None => "Made the file.".into(),
+    };
+    Ok(Plan { keep: vec![Before { path: p.into(), before, after: Some(hash(text.as_bytes())) }], write: vec![(p.into(), Some(text.as_bytes().to_vec()))], said })
+}
+
+// What a change left behind. A small model took three lines out while adding one, and called the job done.
+fn told(before: &str, after: &str) -> String {
+    let gone: Vec<&str> = before.lines().filter(|l| !l.trim().is_empty() && !after.lines().any(|a| a == *l)).take(5).collect();
+    let gone = if gone.is_empty() { String::new() } else { format!(" Lines that are gone now: {}.", gone.join(" | ")) };
+    let gone: String = gone.chars().take(400).collect();
+    if after.chars().count() > 1200 { gone } else { format!("{gone} It now says:\n{after}") }
+}
+
+pub fn plan_add(p: &Path, text: &str) -> Result<Plan, String> {
+    if text.trim().is_empty() {
+        return Err("Say what to add.".into());
+    }
+    let t = String::from_utf8(now(p)?.unwrap_or_default()).map_err(|_| "That file is not text.")?;
+    let end = if t.contains("\r\n") { "\r\n" } else { "\n" };
+    let text = text.trim_matches('\n').replace("\r\n", "\n").replace('\n', end);
+    let gap = if t.is_empty() || t.ends_with('\n') { "" } else { end };
+    plan_write(p, &format!("{t}{gap}{text}{end}"))
 }
 
 pub fn plan_edit(p: &Path, old: &str, new: &str) -> Result<Plan, String> {
@@ -221,7 +243,10 @@ pub fn plan_edit(p: &Path, old: &str, new: &str) -> Result<Plan, String> {
     match t.matches(old.as_str()).count() {
         _ if old.is_empty() => Err("Say which text to replace.".into()),
         0 => Err("That text is not in the file. Read the file again and copy it exactly.".into()),
-        1 => plan_write(p, &t.replacen(old.as_str(), &new, 1)).map(|x| Plan { said: "Changed the file.".into(), ..x }),
+        1 => {
+            let after = t.replacen(old.as_str(), &new, 1);
+            plan_write(p, &after).map(|x| Plan { said: format!("Changed the file.{}", told(&t, &after)), ..x })
+        },
         n => Err(format!("That text is in the file {n} times. Include more of the text around it.")),
     }
 }

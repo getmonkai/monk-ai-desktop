@@ -307,6 +307,7 @@ impl Agent {
             "files.search" => return read(folder::search(&p, t("query"))?),
             "files.read" => return read(folder::read(&p, n("from", 1), n("lines", 200).min(400))?),
             "files.write" => folder::plan_write(&p, t("text"))?,
+            "files.add" => folder::plan_add(&p, t("text"))?,
             "files.edit" => folder::plan_edit(&p, t("old"), t("new"))?,
             "files.move" => folder::plan_move(&p, Path::new(t("to")))?,
             "files.delete" => folder::plan_delete(&p)?,
@@ -585,6 +586,15 @@ mod tests {
         a.answer(s.id, true, "").unwrap();
         assert!(dir.join("new").is_dir());
         assert_eq!(a.act(&j.id, "files.folder", &json!({ "path": "ideas.md" }), "").unwrap().state, "failed");
+        std::fs::write(dir.join("zz.txt"), "milk\r\neggs").unwrap();
+        let s = a.act(&j.id, "files.add", &json!({ "path": "zz.txt", "text": "butter" }), "").unwrap();
+        let s = if s.state == "waiting" { a.answer(s.id, true, "").unwrap() } else { s };
+        assert_eq!(std::fs::read_to_string(dir.join("zz.txt")).unwrap(), "milk\r\neggs\r\nbutter\r\n");
+        assert!(s.result.contains("It now says") && !s.result.contains("gone"), "{}", s.result);
+        let s = a.act(&j.id, "files.write", &json!({ "path": "zz.txt", "text": "butter\n" }), "").unwrap();
+        assert!(s.result.contains("gone now: milk | eggs."), "{}", s.result);
+        a.undo(s.id).unwrap();
+        assert!(std::fs::read_to_string(dir.join("zz.txt")).unwrap().starts_with("milk"));
         assert_eq!(a.act(&j.id, "files.delete", &json!({ "path": "gone.txt" }), "").unwrap().state, "failed");
         let found = |q: &str| a.act(&j.id, "files.search", &json!({ "path": ".", "query": q }), "").unwrap().result;
         assert!(found("milk").starts_with("list.txt:"));

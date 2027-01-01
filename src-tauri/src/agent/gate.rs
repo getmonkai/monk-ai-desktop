@@ -96,7 +96,7 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
     let s = |k: &str| args[k].as_str().unwrap_or("");
     let n = match action {
         "files.list" | "files.read" | "files.search" | "git.look" => if folder.is_some() { Need::Free } else { Need::Never("Jobs only work in folders you picked.") },
-        "files.write" | "files.edit" | "files.move" | "files.folder" => match folder {
+        "files.write" | "files.edit" | "files.add" | "files.move" | "files.folder" => match folder {
             Some(f) => Need::Once(format!("edit:{f}")),
             None => Need::Never("Jobs only work in folders you picked."),
         },

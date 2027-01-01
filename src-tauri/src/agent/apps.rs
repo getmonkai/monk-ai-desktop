@@ -695,6 +695,11 @@ pub(super) mod win {
         if p.usable && !p.rid.is_empty() { format!("{} {}", number(w, p), p.line) } else { p.line.clone() }
     }
 
+    // "field 'Characters to copy :'" is about Characters to copy.
+    fn find_words(s: &str) -> Vec<String> {
+        s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !["field", "button", "the", "a"].contains(w)).map(String::from).collect()
+    }
+
     fn look(c: &Call, args: &Value) -> Res<Did> {
         let w = open_window(c, args)?;
         if unsafe { IsIconic(hw(w.h)) } != 0 {
@@ -707,9 +712,13 @@ pub(super) mod win {
             c.sleep(1000)?;
             parts = snapshot(c, &w, None)?;
         }
-        let words: Vec<String> = args["find"].as_str().unwrap_or("").to_lowercase().split_whitespace().map(String::from).collect();
+        let words = find_words(args["find"].as_str().unwrap_or(""));
+        let has = |p: &Part, x: &String| p.line.to_lowercase().contains(x.as_str());
+        let every = |p: &Part| words.iter().all(|x| has(p, x));
+        // Nothing with all the words: then the whole list, or the model would lose the numbers it needs.
+        let missed = !words.is_empty() && !parts.iter().any(every);
         let (mut out, mut numbered, mut text, mut left) = (Vec::new(), 0, 0, 0);
-        for p in parts.iter().filter(|p| words.iter().all(|x| p.line.to_lowercase().contains(x))) {
+        for p in parts.iter().filter(|p| missed || every(p)) {
             let room = if p.usable { numbered < SHOWN } else { text + p.line.len() <= TEXT_MAX };
             if !room {
                 left += 1;
@@ -726,7 +735,9 @@ pub(super) mod win {
             out.push(format!("{left} more not shown. Use find with a word to see them."));
         }
         if out.is_empty() {
-            out.push(if words.is_empty() { "Nothing in this window can be read this way. Take a picture of it with app.picture and click with app.click.".into() } else { "Nothing in this window matches those words.".to_string() });
+            out.push("Nothing in this window can be read this way. Take a picture of it with app.picture and click with app.click.".to_string());
+        } else if missed {
+            out.insert(0, "Nothing matches those words. This is all there is:".into());
         }
         Ok(Did { text: format!("Window {}: {}\n{}", w.h, tidy(&w.title, 120), out.join("\n")), outside: true, ..Default::default() })
     }
