@@ -412,6 +412,7 @@ impl Site {
         let s = |k: &str| args[k].as_str().unwrap_or("");
         *lock(&self.refused) = None;
         let mut max = SHORT_MAX;
+        let mut asked = String::new();
         let w = match action {
             "site.open" => {
                 max = TEXT_MAX;
@@ -446,14 +447,21 @@ impl Site {
                 } else {
                     let mut a = args.clone();
                     a["do"] = json!(if action == "site.press" { "press" } else { "type" });
-                    self.ask(&w, "act", a, stop)?;
+                    asked = self.ask(&w, "act", a, stop)?["asked"].as_str().unwrap_or("").into();
                 }
                 self.settle(&w, &id, false, Duration::from_secs(10), stop)?;
+                // A box that came up a moment after the press.
+                if let Some(a) = self.ask(&w, "state", Value::Null, stop).ok().as_ref().and_then(|s| s["asked"].as_str()).filter(|a| !a.is_empty()) {
+                    asked = a.into();
+                }
                 w
             }
             _ => return Err("Jobs cannot do that.".into()),
         };
-        let text = self.read(&w, s("find"), number(&args["from"]), max, stop)?;
+        let mut text = self.read(&w, s("find"), number(&args["from"]), max, stop)?;
+        if !asked.is_empty() {
+            text = format!("The page showed a message box: \"{}\". Monk AI answered no.\n{text}", cut(&asked, 150));
+        }
         Ok(Did { text, outside: true, changed: false })
     }
 }

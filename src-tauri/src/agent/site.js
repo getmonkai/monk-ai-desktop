@@ -38,7 +38,24 @@
   const MENU = 'nav,aside,footer,header,[role=navigation],[role=banner],[role=contentinfo],[role=complementary],[role=menu],[role=menubar]';
   const SKIP = new Set(['script', 'style', 'noscript', 'template', 'svg', 'canvas', 'iframe', 'video', 'audio', 'head']);
   const els = [], secrets = new WeakSet();
-  const clean = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+  // Half an emoji left by a cut would make the whole answer unreadable for Rust, so lone halves go.
+  const clean = (s) => String(s || '').replace(/\p{Cs}/gu, '').replace(/\s+/g, ' ').trim();
+  const cut = (s, n) => clean(clean(s).slice(0, n));
+
+  // Tauri's dialog plugin replaces the page's message boxes, and its confirm() returns a promise, which a page reads as
+  // "yes". The real ones are out of reach, so a box is never shown: the answer is "no", and a job is told what was asked.
+  let asked = '';
+  const box = (no) => (text) => {
+    asked = cut(text, 150) || 'message';
+    return no;
+  };
+  W.alert = box();
+  W.confirm = box(false);
+  W.prompt = box(null);
+  // A new tab opens in this window anyway. Said before Tauri's opener script (a bubbling listener) swallows the click.
+  const here = (x) => x?.getAttribute?.('target') !== '_self' && (x?.getAttribute?.('target') || D.querySelector('base[target]')) && x.setAttribute('target', '_self');
+  W.addEventListener('click', (e) => here(e.composedPath().find((x) => x.localName === 'a' || x.localName === 'area')), true);
+  W.addEventListener('submit', (e) => here(e.target), true);
 
   // Once seen as a password or card box it stays one, also after "show password".
   const isSecret = (e) => {
@@ -71,7 +88,7 @@
   const nameOf = (e, kind) => {
     const out = [];
     const add = (s) => {
-      s = clean(s).slice(0, 120);
+      s = cut(s, 120);
       if (s && !out.some((x) => x.toLowerCase().includes(s.toLowerCase()))) out.push(s);
     };
     const attr = (a) => add(e.getAttribute(a));
@@ -88,7 +105,7 @@
       for (const i of e.querySelectorAll('img[alt],svg title,[aria-label]')) add(i.getAttribute('alt') || i.getAttribute('aria-label') || i.textContent);
       if (!out.length || kind === 'button') attr('title');
     }
-    return out.join(' / ').slice(0, 300);
+    return cut(out.join(' / '), 300);
   };
 
   const formOf = (e) => e.form || e.closest('form');
@@ -193,10 +210,10 @@
       const e = t.e, { name, kind } = about(e);
       els.push(e);
       const o = { n: els.length, kind, name, line: at[Math.min(t.line, lines.length - 1)] ?? 0, main: t.main };
-      if (kind === 'field') o.value = clean(e.isContentEditable ? e.innerText : e.value).slice(0, 80);
+      if (kind === 'field') o.value = cut(e.isContentEditable ? e.innerText : e.value, 80);
       if (kind === 'select') {
-        o.value = clean(e.selectedOptions?.[0]?.text).slice(0, 80);
-        o.options = [...(e.options || [])].slice(0, 12).map((p) => clean(p.text).slice(0, 30)).join(', ');
+        o.value = cut(e.selectedOptions?.[0]?.text, 80);
+        o.options = [...(e.options || [])].slice(0, 12).map((p) => cut(p.text, 30)).join(', ');
       }
       if (kind === 'checkbox') o.value = e.checked || e.getAttribute('aria-checked') === 'true' ? 'on' : 'off';
       return o;
@@ -213,15 +230,6 @@
   const key = (e, type) => Reflect.apply(dispatch, e, [new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true })]);
   const fire = (e, ev) => Reflect.apply(dispatch, e, [ev]);
 
-  // A message box would stop the script for good, so the page's questions get "no" while a job acts.
-  const quiet = () => {
-    const old = [W.alert, W.confirm, W.prompt];
-    W.alert = () => {};
-    W.confirm = () => false;
-    W.prompt = () => null;
-    setTimeout(() => { [W.alert, W.confirm, W.prompt] = old; }, 5000);
-  };
-
   // Found, checked and used in one go, so the page cannot swap it in between.
   const act = (a) => {
     const e = find(a.n);
@@ -229,12 +237,10 @@
     if (is.kind === 'password') throw new Error('Monk AI does not use password or card boxes. Sign in yourself in the Monk AI browser.');
     if (is.name !== a.name || is.kind !== a.kind || is.url !== (a.url ?? null)) throw new Error('That part of the page changed. Read it again (site.read).');
     if (e.disabled || e.getAttribute('aria-disabled') === 'true') throw new Error('That is switched off on the page now.');
-    quiet();
+    asked = '';
     last = now();
     e.scrollIntoView({ block: 'center' });
     e.focus?.();
-    // A new tab opens here anyway, and not every engine reports one that a script's click asked for.
-    for (const x of [e.closest('a[href]'), formOf(e)]) x?.setAttribute('target', '_self');
     if (a.do === 'press') {
       if (e.type === 'file') throw new Error('Monk AI does not choose files on a website.');
       const o = { bubbles: true, cancelable: true, composed: true, view: W, button: 0 };
@@ -244,7 +250,7 @@
       fire(e, new MouseEvent('mouseup', o));
       if (e instanceof HTMLElement) Reflect.apply(click, e, []);
       else fire(e, new MouseEvent('click', o));
-      return {};
+      return { asked };
     }
     const text = String(a.text ?? ''), t = e.localName;
     const changed = () => {
@@ -264,7 +270,7 @@
       fire(e, new KeyboardEvent('keyup', { bubbles: true }));
     } else if (e.isContentEditable) {
       getSelection().selectAllChildren(e);
-      D.execCommand('insertText', false, text);
+      if (!D.execCommand('insertText', false, text)) throw new Error('The page did not take the text.');
     } else {
       throw new Error('Nothing can be typed there. Press it instead, or pick another thing.');
     }
@@ -277,7 +283,7 @@
       }
       key(e, 'keyup');
     }
-    return {};
+    return { asked };
   };
 
   const ops = {
@@ -285,7 +291,7 @@
       // A request that stays open (long polling) must not hold a job.
       let open = 0;
       for (const t of busy) if (now() - t.at < 3000) open++;
-      return { id: performance.timeOrigin, ready: D.readyState, quiet: now() - last, busy: open };
+      return { id: performance.timeOrigin, ready: D.readyState, quiet: now() - last, busy: open, asked };
     },
     snap,
     facts: (a) => about(find(a.n), a.enter),
