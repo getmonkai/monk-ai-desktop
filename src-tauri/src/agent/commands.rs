@@ -355,7 +355,8 @@ fn under(path: &str, base: &str) -> bool {
 }
 
 fn look(r: &Repo, dir: &Path, what: &str, file: &str, stop: &dyn Fn() -> bool) -> Result<Did, String> {
-    let file = if file.is_empty() { None } else { Some(r.name(dir, file)?) };
+    // "." at the top of the project comes out empty, which means everything.
+    let file = if file.is_empty() { None } else { Some(r.name(dir, file)?).filter(|f| !f.is_empty()) };
     let wanted = |p: &str| file.as_deref().is_none_or(|f| under(p, f));
     match what {
         "status" => {
@@ -489,6 +490,7 @@ fn push_branch(r: &Repo, stop: &dyn Fn() -> bool) -> Result<String, String> {
     Ok(now)
 }
 
+const NOT_ON_GITHUB: &str = "This project is not on GitHub.";
 const NO_GH: &str = "GitHub's gh tool is not installed. Install it from cli.github.com, then run: gh auth login";
 const NOT_SIGNED: &str = "GitHub's gh tool is not signed in. In a terminal, run: gh auth login";
 
@@ -501,6 +503,10 @@ fn gh(r: &Repo, args: &[&str], stop: &dyn Fn() -> bool) -> Result<Ran, String> {
     let g = run(c, GIT_TIME, stop)?;
     if let Some(why) = &g.cut_off {
         return Err(why.clone());
+    }
+    // Asked first: gh's words for this also say "gh auth login".
+    if !g.ok() && (g.all.contains("known GitHub host") || g.all.contains("no git remotes")) {
+        return Err(NOT_ON_GITHUB.into());
     }
     if g.code == Some(4) || (!g.ok() && g.all.contains("gh auth login")) {
         return Err(NOT_SIGNED.into());
@@ -526,7 +532,7 @@ fn github(r: &Repo, what: &str, number: Option<u64>, stop: &dyn Fn() -> bool) ->
     let n = number.map(|n| n.to_string());
     let args: Vec<&str> = match (what, n.as_deref()) {
         ("issues", _) => vec!["issue", "list", "--limit", "30"],
-        ("issue", Some(n)) => vec!["issue", "view", n, "--comments"],
+        ("issue", Some(n)) => vec!["issue", "view", n],
         ("issue", None) => return Err("Say the issue number.".into()),
         ("pulls", _) => vec!["pr", "list", "--limit", "30"],
         ("checks", Some(n)) => vec!["pr", "checks", n],
@@ -538,7 +544,16 @@ fn github(r: &Repo, what: &str, number: Option<u64>, stop: &dyn Fn() -> bool) ->
     if !g.ok() && !(what == "checks" && !g.out.trim().is_empty()) {
         return Err(format!("GitHub could not show that.\n{}", tail(&g.all)));
     }
-    let text = if g.out.trim().is_empty() { "Nothing there.".into() } else { tail(&g.out) };
+    let mut text = if g.out.trim().is_empty() { "Nothing there.".into() } else { tail(&g.out) };
+    // Without a terminal, --comments prints only the comments, so the issue itself is asked for on its own.
+    if let ("issue", Some(n)) = (what, n.as_deref()) {
+        let said = gh(r, &["issue", "view", n, "--comments"], stop)?;
+        if said.ok() && !said.out.trim().is_empty() {
+            let body: String = g.out.chars().take(SHOWN / 2).collect();
+            let skip = said.out.chars().count().saturating_sub(SHOWN / 2);
+            text = format!("{}\n\nComments:\n{}", body.trim_end(), said.out.chars().skip(skip).collect::<String>().trim_end());
+        }
+    }
     Ok(Did { text, outside: true, changed: false })
 }
 
@@ -591,8 +606,8 @@ fn test(dir: &Path, time: Duration, stop: &dyn Fn() -> bool) -> Result<Did, Stri
         None if r.ok() => "The tests passed.".into(),
         None => format!("The tests failed (exit {}).", r.exit()),
     };
-    // Test output can quote anything, including files from strangers.
-    Ok(Did { text: format!("{how}\n$ {}\n{}", cmd.join(" "), tail(&r.all)), outside: true, changed: false })
+    // The project's own output: marking it as outside text would make every later edit ask again.
+    did(format!("{how}\n$ {}\n{}", cmd.join(" "), tail(&r.all)))
 }
 
 fn command(name: &str, args: &[String], dir: &Path, time: Duration, stop: &dyn Fn() -> bool) -> Result<Did, String> {
@@ -705,6 +720,7 @@ mod tests {
             assert!(!t.contains(".env") && !t.contains("server.key") && !t.contains("hunter2"), "{t}");
             assert!(t.contains("a.txt") && t.contains("new.txt"));
         }
+        assert!(act("git.look", json!({ "what": "log", "file": "." }), &d).unwrap().contains("first"));
         for bad in [".env", "--output=x", "../x"] {
             assert!(act("git.look", json!({ "what": "diff", "file": bad }), &d).is_err(), "{bad}");
         }
@@ -817,6 +833,6 @@ mod tests {
             return;
         }
         let t = go("project.test", &json!({}), Some(&d), ON).unwrap();
-        assert!(t.text.starts_with("The tests failed") && t.text.contains("ran-it") && !t.changed, "{}", t.text);
+        assert!(t.text.starts_with("The tests failed") && t.text.contains("ran-it") && !t.changed && !t.outside, "{}", t.text);
     }
 }

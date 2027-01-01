@@ -33,6 +33,9 @@ struct Server {
     // Each tool as it was when the server was added, to tell when one has changed since.
     #[serde(default)]
     seen: BTreeMap<String, String>,
+    // The tools as last seen, so listing them starts nothing.
+    #[serde(default)]
+    tools: Vec<Value>,
 }
 
 struct Conn {
@@ -321,6 +324,14 @@ impl Mcp {
         Wait { end: Instant::now() + time, stop, epoch: (&self.epoch, self.epoch.load(Ordering::SeqCst)) }
     }
 
+    // Keeps the saved list up to date, so a changed tool stays marked after the server ends.
+    fn note(&self, s: &Server, tools: &[Value]) {
+        let now = shown(s, tools);
+        if now != s.tools {
+            self.change(|all| all.iter_mut().filter(|x| x.name == s.name).for_each(|x| x.tools = now.clone())).ok();
+        }
+    }
+
     // The running server, started now if it is not running or has died.
     fn ready<'a>(&self, s: &Server, slot: &'a mut Option<Conn>, stop: &dyn Fn() -> bool) -> Result<&'a mut Conn, String> {
         if slot.as_mut().is_some_and(|c| !matches!(c.child.try_wait(), Ok(None))) {
@@ -340,6 +351,7 @@ impl Mcp {
             match started {
                 Ok(c) => {
                     errors.remove(&s.name);
+                    self.note(s, &c.tools);
                     *slot = Some(c);
                 }
                 Err(e) => {
@@ -379,7 +391,7 @@ impl Mcp {
         if self.server(name).is_ok() {
             return Err("There is already a server with that name.".into());
         }
-        let mut s = Server { name: name.into(), command: command.trim().into(), args, env: env.iter().map(|(k, _)| k.clone()).collect(), on: true, seen: Default::default() };
+        let mut s = Server { name: name.into(), command: command.trim().into(), args, env: env.iter().map(|(k, _)| k.clone()).collect(), on: true, seen: Default::default(), tools: vec![] };
         let never = || false;
         let conn = connect(&s, &env, &self.dir, &self.wait(self.start_time, &never))?;
         s.seen = conn.tools.iter().map(|t| (t["name"].as_str().unwrap_or("").to_string(), about(t))).collect();
@@ -389,7 +401,8 @@ impl Mcp {
                 return Err(format!("The computer's key store could not save {k}, so the server was not added."));
             }
         }
-        let tools = shown(&s, &conn.tools);
+        s.tools = shown(&s, &conn.tools);
+        let tools = s.tools.clone();
         self.change(|all| all.push(s))?;
         *lock(&self.slot(name)) = Some(conn);
         lock(&self.errors).remove(name);
@@ -419,31 +432,18 @@ impl Mcp {
         Ok(())
     }
 
-    // The tools of every server that is on. One that cannot start is left out, and list() says why.
+    // The tools of every server that is on: as they are for a running one, as last seen for the rest. Never starts or
+    // waits for a server; go() does that.
     pub fn tools(&self) -> Vec<Value> {
-        let servers: Vec<Server> = self.load().unwrap_or_default().into_iter().filter(|s| s.on).collect();
-        std::thread::scope(|scope| {
-            let each: Vec<_> = servers
-                .iter()
-                .map(|s| {
-                    scope.spawn(move || {
-                        let never = || false;
-                        let slot = self.slot(&s.name);
-                        let mut slot = lock(&slot);
-                        let Ok(conn) = self.ready(s, &mut slot, &never) else { return vec![] };
-                        if conn.stale.load(Ordering::SeqCst) {
-                            if let Err(f) = conn.load_tools(&self.wait(self.start_time, &never)) {
-                                lock(&self.errors).insert(s.name.clone(), f.why);
-                                *slot = None;
-                                return vec![];
-                            }
-                        }
-                        shown(s, &conn.tools)
-                    })
-                })
-                .collect();
-            each.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
-        })
+        self.load()
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.on)
+            .flat_map(|s| match self.slot(&s.name).try_lock().ok().as_deref() {
+                Some(Some(conn)) => shown(s, &conn.tools),
+                _ => s.tools.clone(),
+            })
+            .collect()
     }
 
     pub fn go(&self, args: &Value, stop: &dyn Fn() -> bool) -> Result<Did, String> {
@@ -465,7 +465,14 @@ impl Mcp {
         let slot = self.slot(name);
         let mut slot = lock(&slot);
         let conn = self.ready(&s, &mut slot, stop)?;
-        if !conn.tools.iter().any(|t| t["name"] == tool) && !conn.stale.load(Ordering::SeqCst) {
+        if conn.stale.load(Ordering::SeqCst) {
+            if let Err(f) = conn.load_tools(&self.wait(self.start_time, stop)) {
+                *slot = None;
+                return Err(f.why);
+            }
+            self.note(&s, &conn.tools);
+        }
+        if !conn.tools.iter().any(|t| t["name"] == tool) {
             return Err(format!("That server has no tool called \"{tool}\"."));
         }
         match conn.ask("tools/call", json!({ "name": tool, "arguments": input }), &self.wait(self.call_time, stop)) {
@@ -627,9 +634,20 @@ require('readline').createInterface({ input: process.stdin }).on('line', line =>
         m.start_time = Duration::from_secs(3);
         assert!(m.add("mute", "node", vec![script.clone(), "mute".into()], vec![]).unwrap_err().contains("too long"));
         assert!(m.add("gone", "no-such-program-monk", vec![], vec![]).is_err());
-        m.change(|all| all.push(Server { name: "mute".into(), command: "node".into(), args: vec![script, "mute".into()], env: vec![], on: true, seen: Default::default() })).unwrap();
+        m.change(|all| all.push(Server { name: "mute".into(), command: "node".into(), args: vec![script, "mute".into()], env: vec![], on: true, seen: Default::default(), tools: vec![] })).unwrap();
         let tools = m.tools();
         assert!(tools.len() == 10 && tools.iter().all(|t| t["server"] == "fake"));
+        assert!(m.go(&json!({ "server": "mute", "tool": "echo" }), ON).unwrap_err().contains("too long"));
+        // Listing starts nothing and waits for nothing, even while a call is running.
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| call(&m, "slow", json!({})));
+            std::thread::sleep(Duration::from_millis(500));
+            let begun = Instant::now();
+            assert_eq!(m.tools().len(), 10);
+            assert!(begun.elapsed() < Duration::from_secs(1));
+            m.stop_all();
+            assert!(waiting.join().unwrap().is_err());
+        });
         let list = m.list();
         assert!(list[0].get("error").is_none() && list[1]["error"].as_str().unwrap().contains("too long"), "{list:?}");
     }
