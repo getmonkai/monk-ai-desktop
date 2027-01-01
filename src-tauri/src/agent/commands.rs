@@ -253,7 +253,7 @@ impl Repo {
         while let (Some(scope), Some(key)) = (parts.next(), parts.next()) {
             let k = key.to_lowercase();
             let runs = k.starts_with("filter.")
-                || (k.starts_with("gpg.") && k.ends_with("program"))
+                || (k.starts_with("gpg.") && (k.ends_with("program") || k.ends_with("command")))
                 || (k.starts_with("credential.") && k.ends_with("helper"))
                 || ["core.sshcommand", "core.askpass", "core.gitproxy"].contains(&k.as_str())
                 || (k.starts_with("remote.") && [".receivepack", ".uploadpack", ".vcs"].iter().any(|e| k.ends_with(e)));
@@ -588,13 +588,18 @@ fn program(name: &str, args: &[String], dir: &Path) -> Result<Command, String> {
     let path = find(name, &dir).ok_or_else(|| format!("There is no program called \"{name}\" on this computer."))?;
     let mut c = Command::new(path);
     c.args(args).current_dir(&dir);
+    no_keys(&mut c);
+    Ok(c)
+}
+
+// Keys in the user's own settings are not for programs that a job starts.
+pub(super) fn no_keys(c: &mut Command) {
     for (k, _) in std::env::vars_os() {
         let u = k.to_string_lossy().to_uppercase();
         if ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|w| u.contains(w)) {
             c.env_remove(&k);
         }
     }
-    Ok(c)
 }
 
 fn test(dir: &Path, time: Duration, stop: &dyn Fn() -> bool) -> Result<Did, String> {

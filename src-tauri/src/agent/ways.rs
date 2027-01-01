@@ -12,6 +12,16 @@ pub struct Ways {
     pub site: Site,
 }
 
+// Pictures of windows and from tools are only for the job that made them.
+pub fn clear_pictures() {
+    for f in std::fs::read_dir(std::env::temp_dir()).into_iter().flatten().flatten() {
+        let n = f.file_name().to_string_lossy().to_string();
+        if n.starts_with("monk-window-") || n.starts_with("monk-mcp-") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
 impl Hands for Ways {
     fn facts(&self, action: &str, args: &mut Value) -> Result<Option<(String, String)>, String> {
         if action.starts_with("site.") {
@@ -49,6 +59,7 @@ impl Hands for Ways {
     }
     fn done(&self) -> String {
         let left = apps::close();
+        clear_pictures();
         if left.is_empty() { String::new() } else { format!("\n\nStill open in the background, maybe with changes that are not saved: {}. They close when Monk AI closes.", left.join(", ")) }
     }
     fn quit(&self) {

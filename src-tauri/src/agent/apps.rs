@@ -143,12 +143,20 @@ pub(super) mod win {
         }
         let w = window(c, num(args, "window")?)?;
         let closed = gate::closed_app(&w.exe, &w.title, &[]).is_some();
+        args["dialog"] = json!(text_of(w.h, true) == "#32770");
         match action {
             // A closed window is not read at all; the gate says why.
             "app.press" | "app.type" if !closed => {
                 let live = find(c, &w, num(args, "n")?)?;
                 args["name"] = json!(live.name);
                 args["kind"] = json!(live.kind);
+            }
+            // What is really there, next to what the model says it clicks.
+            "app.click" if !closed => {
+                let seen = lock(&PICTURES).get(&w.h).copied();
+                let (r, x, y) = (rect(w.h)?, num(args, "x")?, num(args, "y")?);
+                let el = seen.and_then(|(_, _, s)| auto().ok()?.element_from_point(uiautomation::types::Point::new(r.left + ((x as f64 + 0.5) / s) as i32, r.top + ((y as f64 + 0.5) / s) as i32)).ok());
+                args["name"] = json!(el.and_then(|e| e.get_name().ok()).unwrap_or_default());
             }
             "app.key" => args["name"] = json!(parse_key(args["key"].as_str().unwrap_or(""))?.name),
             _ => {}

@@ -137,6 +137,7 @@ fn connect(s: &Server, values: &[(String, String)], dir: &PathBuf, wait: &Wait) 
     let path = find(&s.command, dir).ok_or_else(|| format!("There is no program called \"{}\" on this computer.", s.command))?;
     let mut c = Command::new(path);
     quiet(&mut c);
+    super::commands::no_keys(&mut c);
     c.args(&s.args).current_dir(dir).envs(values.iter().map(|(k, v)| (k, v)));
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| format!("Could not start \"{}\".", s.command))?;
     let tree = Tree::of(&child);
@@ -203,7 +204,8 @@ fn connect(s: &Server, values: &[(String, String)], dir: &PathBuf, wait: &Wait) 
 }
 
 fn about(tool: &Value) -> String {
-    folder::hash(tool["description"].as_str().unwrap_or("").as_bytes())
+    // The names and notes of its fields reach the model too.
+    folder::hash(format!("{}{}", tool["description"].as_str().unwrap_or(""), tool["inputSchema"]).as_bytes())
 }
 
 fn shown(s: &Server, tools: &[Value]) -> Vec<Value> {

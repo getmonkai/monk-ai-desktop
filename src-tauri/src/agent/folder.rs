@@ -19,12 +19,31 @@ pub fn hash(b: &[u8]) -> String {
     sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
 
-// Keys and passwords are never shown to a model, and Git's own folder is changed only through Git.
+// Keys and passwords are never shown to a model, and Git's own folder is changed only through Git. What is in Monk AI's own
+// folder or PowerShell's would run by itself later.
 pub(super) fn private(p: &Path) -> bool {
     let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     let ext = n.rsplit('.').next().unwrap_or("");
     n.starts_with(".env") || n.starts_with("id_rsa") || n.starts_with("id_ed25519") || [".npmrc", ".netrc", ".git-credentials", "credentials.json", ".pypirc"].contains(&n.as_str()) || ["pem", "key", "p8", "p12", "pfx", "kdbx", "keystore", "jks"].contains(&ext)
-        || p.components().any(|c| [".git", ".ssh", ".aws", ".gnupg"].contains(&c.as_os_str().to_string_lossy().to_lowercase().as_str()))
+        || p.components().any(|c| [".git", ".ssh", ".aws", ".gnupg", "ai.monk.desktop", "windowspowershell", "powershell"].contains(&c.as_os_str().to_string_lossy().to_lowercase().as_str()))
+}
+
+// On another computer. Only asking whether such a path exists already signs in there, so this looks at the name alone.
+fn far(p: &Path) -> bool {
+    use std::path::Prefix::{Disk, VerbatimDisk};
+    matches!(p.components().next(), Some(Component::Prefix(x)) if !matches!(x.kind(), Disk(_) | VerbatimDisk(_)))
+}
+
+// Folders of the system and of other programs: what is changed there can start by itself.
+fn system(p: &Path) -> bool {
+    let of = ["ProgramData", "windir", "ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(|k| std::env::var_os(k).map(PathBuf::from));
+    let own = [dirs::data_dir(), dirs::data_local_dir(), dirs::config_dir()].into_iter().flatten();
+    let fixed = ["/etc", "/usr", "/bin", "/sbin", "/opt", "/var", "/boot", "/root", "/System", "/Library"].map(PathBuf::from);
+    // Tests work in the temp folder, which is inside one of these.
+    if cfg!(test) && std::env::temp_dir().canonicalize().is_ok_and(|t| p.starts_with(t)) {
+        return false;
+    }
+    of.chain(own).chain(fixed).any(|d| d.canonicalize().is_ok_and(|d| p.starts_with(d)))
 }
 
 // Where a name from the model points, and the picked folder it is in. Links are followed first, so none can lead outside.
@@ -45,6 +64,9 @@ pub fn find(name: &str) -> Result<PathBuf, String> {
         "videos" => dirs::video_dir(),
         _ => None,
     };
+    if Path::new(rest).has_root() || matches!(Path::new(rest).components().next(), Some(Component::Prefix(_))) {
+        return Err("That folder does not exist.".into());
+    }
     let p = match own {
         Some(o) => o.join(rest),
         None if Path::new(name).is_absolute() => PathBuf::from(name),
@@ -54,8 +76,12 @@ pub fn find(name: &str) -> Result<PathBuf, String> {
         return Err("That folder does not exist.".into());
     }
     small(&p)?;
-    if private(&p.canonicalize().map_err(|_| "That folder does not exist.")?) {
+    let real = p.canonicalize().map_err(|_| "That folder does not exist.")?;
+    if private(&real) {
         return Err("Files with keys or passwords are closed to jobs.".into());
+    }
+    if far(&real) || system(&real) {
+        return Err("That folder belongs to the system or to other programs, so it is closed to jobs.".into());
     }
     Ok(p)
 }
@@ -78,6 +104,9 @@ pub fn place(folders: &[PathBuf], name: &str) -> Result<(PathBuf, PathBuf), Stri
     // "file.txt:hidden" is a second, hidden file on Windows.
     let odd = full.components().any(|c| matches!(c, Component::ParentDir) || matches!(c, Component::Normal(x) if x.to_string_lossy().contains(':')));
     if odd {
+        return Err(out());
+    }
+    if far(&full) && !folders.iter().any(|f| full.starts_with(f) || f.canonicalize().is_ok_and(|c| full.starts_with(c))) {
         return Err(out());
     }
     let near = full.ancestors().find(|a| a.symlink_metadata().is_ok()).ok_or_else(out)?;
@@ -278,10 +307,24 @@ fn put(p: &Path, b: Option<&[u8]>) -> Result<(), String> {
     })
 }
 
+// Windows notes on a file that it came from the internet, and asks before it runs. A change must not wipe that.
+#[cfg(windows)]
+fn mark(p: &Path) -> PathBuf {
+    let mut n = p.as_os_str().to_owned();
+    n.push(":Zone.Identifier");
+    n.into()
+}
+
 impl Plan {
     pub fn go(self) -> Result<String, String> {
+        #[cfg(windows)]
+        let from_web = self.write.iter().find_map(|(p, _)| std::fs::read(mark(p)).ok());
         for (p, b) in &self.write {
             put(p, b.as_deref())?;
+            #[cfg(windows)]
+            if let (Some(m), Some(_)) = (&from_web, b) {
+                let _ = std::fs::write(mark(p), m);
+            }
         }
         Ok(self.said)
     }

@@ -55,8 +55,7 @@ fn address(s: &str) -> Result<Url, String> {
     Ok(u)
 }
 
-// Why the window may not go there. shortcut: by name only, so a public name that points at a private address gets through,
-// and so do a page's own requests for its parts. Filter at the network level if that is ever not enough.
+// Why the window may not go there, by its name. Where the name points is checked at the connection itself (proxy.rs).
 fn refuses(u: &Url, closed: &[String]) -> Option<&'static str> {
     if u.scheme() == "about" && ["blank", "srcdoc"].contains(&u.path()) {
         return None;
@@ -305,6 +304,7 @@ impl Site {
         let (closed, loading, refused) = (self.closed.clone(), self.loading.clone(), self.refused.clone());
         let (app, closed_new, done, opening) = (self.app.clone(), self.closed.clone(), self.loading.clone(), self.loading.clone());
         let download = (self.refused.clone(), self.loading.clone());
+        let port = super::proxy::port()?;
         let b = WebviewWindowBuilder::new(&self.app, LABEL, WebviewUrl::External(url))
             .title("Monk AI browser")
             // Wide enough that sites show their full layout, search boxes included.
@@ -358,6 +358,13 @@ impl Site {
                 *response.status_mut() = tauri::http::StatusCode::FORBIDDEN;
                 *response.body_mut() = Cow::Borrowed(&[]);
             });
+        // These replace the ones wry sets, so its own stand first. Without the third, addresses of this computer skip the proxy.
+        #[cfg(windows)]
+        let b = b.additional_browser_args(&format!(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --proxy-server=http://127.0.0.1:{port} --proxy-bypass-list=<-loopback> --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+        ));
+        #[cfg(not(windows))]
+        let b = b.proxy_url(Url::parse(&format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?);
         // macOS keeps website data by identifier, not by folder (macOS 14 and later).
         #[cfg(target_os = "macos")]
         let b = b.profile_identifier(*b"monk-ai-browser1");
