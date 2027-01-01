@@ -25,7 +25,7 @@ jobs:
       - run: npm ci
       - run: node scripts/fetch-llama.mjs mac-arm64
       - run: node scripts/fetch-sherpa.mjs mac-arm64
-      - run: cargo test --lib agent::
+      - run: 'cargo test --lib agent::'
         working-directory: src-tauri
   probe:
     runs-on: macos-latest
