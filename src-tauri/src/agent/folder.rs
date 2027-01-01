@@ -134,6 +134,10 @@ fn shown(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
+fn last(p: &Path) -> String {
+    p.file_name().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 pub fn list(dir: &Path) -> Result<String, String> {
     if !dir.is_dir() {
         return Err("That is not a folder.".into());
@@ -228,7 +232,7 @@ pub fn plan_move(from: &Path, to: &Path) -> Result<Plan, String> {
     }
     let b = now(from)?.ok_or("There is no such file.")?;
     let h = hash(&b);
-    Ok(Plan { keep: vec![Before { path: from.into(), before: Some(b.clone()), after: None }, Before { path: to.into(), before: None, after: Some(h) }], write: vec![(to.into(), Some(b)), (from.into(), None)], said: "Moved the file.".into() })
+    Ok(Plan { keep: vec![Before { path: from.into(), before: Some(b.clone()), after: None }, Before { path: to.into(), before: None, after: Some(h) }], write: vec![(to.into(), Some(b)), (from.into(), None)], said: format!("Moved the file. {} is now {}.", last(from), last(to)) })
 }
 
 pub fn plan_delete(p: &Path) -> Result<Plan, String> {

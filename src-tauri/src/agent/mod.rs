@@ -188,6 +188,10 @@ impl Agent {
                 let (to, _) = folder::place(&j.folders, args["to"].as_str().unwrap_or(""))?;
                 args["to"] = json!(to);
             }
+            // Nobody is asked about a file that is not there.
+            if ["files.delete", "files.move", "files.edit"].contains(&action) && !real.exists() {
+                return Err("There is no such file.".into());
+            }
             args["path"] = json!(real);
             folder = Some(root.display().to_string());
         }
@@ -581,6 +585,7 @@ mod tests {
         a.answer(s.id, true, "").unwrap();
         assert!(dir.join("new").is_dir());
         assert_eq!(a.act(&j.id, "files.folder", &json!({ "path": "ideas.md" }), "").unwrap().state, "failed");
+        assert_eq!(a.act(&j.id, "files.delete", &json!({ "path": "gone.txt" }), "").unwrap().state, "failed");
         let found = |q: &str| a.act(&j.id, "files.search", &json!({ "path": ".", "query": q }), "").unwrap().result;
         assert!(found("milk").starts_with("list.txt:"));
         assert!(found("how much milk do I need").contains("some of its words") && found("how much milk do I need").contains("milk"));
