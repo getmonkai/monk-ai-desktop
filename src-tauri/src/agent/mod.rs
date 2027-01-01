@@ -42,6 +42,10 @@ pub trait Hands: Send + Sync {
     fn host(&self) -> String;
     // Must check again that the thing is still the one in args, because a yes can take a while.
     fn go(&self, action: &str, args: &Value, folder: Option<&Path>, stop: &dyn Fn() -> bool) -> Result<Did, String>;
+    // The tool servers the user added (MCP): list, add, remove, switch on or off, and their tools.
+    fn servers(&self, _op: &str, _a: &Value) -> Result<Value, String> {
+        Err("There are no tool servers here.".into())
+    }
 }
 
 pub struct Agent {
@@ -452,5 +456,24 @@ mod tests {
         s.a.begin(&j).unwrap();
         s.a.act(&j, "files.list", &json!({}), "").unwrap();
         assert!(s.a.act(&j, "files.list", &json!({}), "").is_err());
+    }
+
+    // For bench/job.bench.ts in the phone's code: a real model works on the real gate, files and saved jobs.
+    // AGENT_PORT=8191 cargo test agent::tests::serve -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn serve() {
+        let s = set();
+        let a = Arc::new(s.a);
+        let go = move |body: String| {
+            let a = a.clone();
+            async move {
+                let v: Value = serde_json::from_str(&body).unwrap();
+                let r = tokio::task::spawn_blocking(move || a.ask(v["op"].as_str().unwrap(), &v["args"], false)).await.unwrap();
+                json!(r.map_or_else(|e| json!({ "error": e }), |got| json!({ "got": got }))).to_string()
+            }
+        };
+        let at = format!("127.0.0.1:{}", std::env::var("AGENT_PORT").unwrap());
+        axum::serve(tokio::net::TcpListener::bind(at).await.unwrap(), axum::Router::new().route("/", axum::routing::post(go))).await.unwrap();
     }
 }

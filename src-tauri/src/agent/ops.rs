@@ -39,7 +39,9 @@ impl Agent {
                     let asks = steps.iter().find(|s| s.state == "waiting").map(|s| short(json!(s)));
                     let last = steps.last().map(|s| s.label.clone());
                     let mut v = json!(j);
-                    v["memo"] = Value::Null;
+                    if phone {
+                        v["memo"] = Value::Null;
+                    }
                     v["count"] = json!(steps.len());
                     v["asks"] = json!(asks);
                     v["last"] = json!(last);
@@ -114,6 +116,7 @@ impl Agent {
                 self.db().close(s("name"), a["on"] == true)?;
                 Value::Null
             }
+            "servers" | "tools" | "server.add" | "server.remove" | "server.switch" => self.hands.servers(op, a)?,
             "plans" => json!(self.db().plans()?),
             "plan" => {
                 self.db().plan(s("id"), &a["body"], a["next"].as_i64(), a["on"] == true)?;

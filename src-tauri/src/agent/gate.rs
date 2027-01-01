@@ -127,7 +127,7 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
                 _ => Need::Once(format!("app:{exe}")),
             }
         }
-        "site.open" | "site.read" | "site.press" | "site.type" => {
+        "site.open" | "site.read" | "site.press" | "site.type" | "site.back" => {
             let to = if action == "site.open" { host_of(s("url")) } else { Some(seen.host.to_string()).filter(|h| !h.is_empty()) };
             let Some(host) = to else { return Need::Never("That is not a web address.") };
             if let Some(why) = closed_host(&host, seen.blocked) {
@@ -136,7 +136,8 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
             match action {
                 "site.press" | "site.type" if s("kind") == "password" => Need::Never("Password boxes are closed to jobs. Sign in yourself in Monk AI's window."),
                 "site.press" if risky(s("name")) => Need::Every("This button can send, buy, delete or change something."),
-                "site.read" => Need::Free,
+                // Back is a page this job already opened.
+                "site.read" | "site.back" => Need::Free,
                 // Going on within the site that is open; the address itself could carry private things anywhere else.
                 "site.open" | "site.press" if host == seen.host && !s("url").contains('?') => Need::Once(format!("site:{host}")),
                 _ if !seen.sources.is_empty() => Need::Every("It sends something to a site after this job read text from outside."),
