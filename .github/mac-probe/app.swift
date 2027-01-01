@@ -27,4 +27,4 @@ final class D: NSObject, NSApplicationDelegate, NSTextViewDelegate {
         save()
     }
 }
-let d = D(); NSApplication.shared.delegate = d; NSApp.setActivationPolicy(.regular); NSApp.run()
+let d = D(); NSApplication.shared.delegate = d; if mode == "policy" { NSApp.setActivationPolicy(.regular) }; NSApp.run()

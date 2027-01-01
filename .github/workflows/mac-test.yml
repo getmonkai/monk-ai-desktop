@@ -1,4 +1,5 @@
-# Tests of jobs that use programs on a Mac (src-tauri/src/agent/mac.rs). Only for the test branch; no secrets, nothing is published.
+# Can a job use a program on a Mac without showing it? (.github/mac-probe) And the agent tests on a Mac.
+# Only for the test branch; no secrets, nothing is published.
 name: Mac test
 on:
   push:
@@ -9,6 +10,23 @@ concurrency:
   group: mac-test
   cancel-in-progress: true
 jobs:
+  agent:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - run: node scripts/fetch-llama.mjs mac-arm64
+      - run: node scripts/fetch-sherpa.mjs mac-arm64
+      - run: cargo test --lib agent::
+        working-directory: src-tauri
   probe:
     runs-on: macos-latest
     timeout-minutes: 40

@@ -186,11 +186,17 @@ func main2() {
     // The sampler must see a normal start, or its silence means nothing.
     var w = Watch(); let c = launch("/System/Applications/TextEdit.app", hidden: false); nap(4); w.end("CONTROL: TextEdit in the open"); if let c { gone(c) }
     v.activate(options: []); nap(1); print("front \(name(front())), \(victim())")
-    for mode in ["plain", "activate", "regardless", "unhide", "level", "status", "nohide", "late", "menu", "popover", "modal"] {
+    for mode in ["plain", "policy", "activate", "regardless", "unhide", "level", "status", "nohide", "late", "menu", "popover", "modal"] {
         w = Watch(); let a = launch(dir + "/Loud.app", args: [mode, "-"]); nap(mode == "late" ? 9 : 4)
         let h = a.map { hiddenAX($0.processIdentifier) } ?? "?"
         w.end("a program that shows itself: \(mode), started \(a != nil), hidden \(h)"); if let a { gone(a) }
         v.activate(options: []); nap(0.5)
+    }
+    for i in 1...5 {
+        w = Watch(); let a = launch("/System/Applications/Music.app"); let t = now()
+        // How short can it get: ended as soon as its first window is seen.
+        while let a, now() - t < 10000 { if Watch.list().contains(where: { $0["kCGWindowOwnerPID"] as? pid_t == a.processIdentifier }) { kill(a.processIdentifier, SIGKILL); break }; usleep(1000) }
+        nap(1); w.end("Music ended at first sight, round \(i)"); if let a { gone(a) }
     }
     takeover(); v.activate(options: []); nap(0.5)
     for i in 1...3 { print("round \(i)"); for n in ["Music", "TV", "Podcasts", "Books", "News", "Stocks", "Home", "Voice Memos", "App Store", "Shortcuts", "Photo Booth", "Weather", "Clock", "FaceTime", "Messages", "Image Playground", "Journal", "QuickTime Player", "Utilities/Disk Utility"] where i == 1 || n == "Music" { appTest("/System/Applications/\(n).app"); v.activate(options: []) } }

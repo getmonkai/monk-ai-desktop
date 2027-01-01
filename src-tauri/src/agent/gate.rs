@@ -32,6 +32,16 @@ const TERMINALS: [&str; 20] = [
 const SECRETS: [&str; 13] = ["1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "nordpass", "protonpass", "enpass", "credentialuibroker", "consent", "securityhealthsystray", "keychain access"];
 const BROWSERS: [&str; 11] = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "safari", "chromium", "iexplore", "zen"];
 
+// The same on a Mac, by the name of the app in the Applications folder.
+const MAC_TERMINALS: &[&str] = &["iterm", "warp", "warppreview", "ghostty", "wezterm", "hyper", "tabby", "rio"];
+const MAC_FILES: &[&str] = &["finder", "path finder", "forklift", "commander one", "marta", "qspace pro"];
+const MAC_SECRETS: &[&str] = &["passwords", "1password 7", "proton pass", "strongbox", "macpass", "securityagent", "coreservicesuiagent"];
+// Settings of the computer, whatever installs software, and whatever runs scripts.
+const MAC_SYSTEM: &[&str] = &["system settings", "system preferences", "activity monitor", "disk utility", "directory utility", "migration assistant", "installer", "app store", "script editor", "automator", "shortcuts"];
+const MAC_BROWSERS: &[&str] = &[
+    "google chrome", "google chrome beta", "google chrome dev", "google chrome canary", "microsoft edge", "brave browser", "firefox developer edition", "firefox nightly", "safari technology preview", "opera gx", "tor browser", "duckduckgo", "orion", "dia", "comet", "chatgpt atlas",
+];
+
 fn words(s: &str) -> Vec<String> {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
 }
@@ -60,10 +70,16 @@ pub fn closed_app(exe: &str, title: &str, blocked: &[String]) -> Option<&'static
     if exe == "explorer" {
         return Some("The Windows file window is closed to jobs. Use the file steps in a picked folder.");
     }
-    if TERMINALS.contains(&exe) {
+    if MAC_FILES.contains(&exe) {
+        return Some("The file manager is closed to jobs. Use the file steps in a picked folder.");
+    }
+    if MAC_SYSTEM.contains(&exe) {
+        return Some("System settings and software installers are closed to jobs.");
+    }
+    if TERMINALS.contains(&exe) || MAC_TERMINALS.contains(&exe) {
         return Some("Terminals are closed to jobs.");
     }
-    if SECRETS.contains(&exe) || t.contains("windows security") || t.contains("user account control") {
+    if SECRETS.contains(&exe) || MAC_SECRETS.contains(&exe) || t.contains("windows security") || t.contains("user account control") {
         return Some("Password managers and security windows are closed to jobs.");
     }
     if bankish(exe) || bankish(title) {
@@ -126,7 +142,8 @@ pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str,
                 return Need::Never(why);
             }
             let exe = exe.to_lowercase();
-            let browser = BROWSERS.contains(&exe.trim_end_matches(".exe"));
+            let stem = exe.trim_end_matches(".exe").trim_end_matches(".app");
+            let browser = BROWSERS.contains(&stem) || MAC_BROWSERS.contains(&stem);
             match action {
                 "app.press" if s("kind") == "password" => Need::Never("Password boxes are closed to jobs."),
                 "app.type" if s("kind") == "password" => Need::Never("Password boxes are closed to jobs."),
@@ -259,5 +276,16 @@ mod tests {
         assert_eq!(need("mcp.call", &json!({ "server": "x", "tool": "get_scene" }), None, None, &NONE), Need::Once("mcp:x:get_scene".into()));
         assert!(every(need("cmd.run", &json!({}), Some("p"), None, &NONE)));
         assert!(never(need("files.format", &json!({}), Some("p"), None, &NONE)));
+    }
+
+    #[test]
+    fn mac_programs_are_closed_too() {
+        for exe in ["Terminal", "iTerm.app", "Warp", "kitty", "Alacritty", "Ghostty", "Finder", "Keychain Access", "Passwords", "1Password", "Bitwarden", "System Settings", "Script Editor", "Automator", "Activity Monitor", "Installer", "Monk AI"] {
+            assert!(closed_app(exe, "x", &[]).is_some(), "{exe}");
+        }
+        for exe in ["TextEdit", "Calculator", "Stickies"] {
+            assert!(closed_app(exe, "x", &[]).is_none(), "{exe}");
+        }
+        assert!(every(need("app.type", &json!({}), None, Some(("Google Chrome.app", "x")), &NONE)));
     }
 }
