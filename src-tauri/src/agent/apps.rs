@@ -46,6 +46,8 @@ mod win {
     const SHOWN: usize = 40;
     const TEXT_MAX: usize = 3000;
     const TYPE_MAX: usize = 5000;
+    // Key by key is slow, and a text must not stop halfway for lack of time.
+    const KEYS_MAX: usize = 1000;
     const LONG_SIDE: i32 = 1280;
     const GONE: &str = "That item is not in the window any more. Look again.";
 
@@ -471,8 +473,13 @@ mod win {
 
     // ---- What a window offers
 
-    // What is remembered between calls: plain facts only, never live objects. The runtime ids of the numbered elements.
-    static ITEMS: LazyLock<Mutex<HashMap<(isize, u32), Vec<Vec<i32>>>>> = LazyLock::new(Default::default);
+    // What is remembered between calls: plain facts only, never live objects. Each numbered element as it was last shown.
+    struct Item {
+        rid: Vec<i32>,
+        name: String,
+        kind: String,
+    }
+    static ITEMS: LazyLock<Mutex<HashMap<(isize, u32), Vec<Item>>>> = LazyLock::new(Default::default);
     // The last picture of a window: its size on screen and how much it was shrunk.
     static PICTURES: LazyLock<Mutex<HashMap<isize, (i32, i32, f64)>>> = LazyLock::new(Default::default);
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -480,14 +487,20 @@ mod win {
     }
 
     // A number stays with its element for as long as the window is open. New elements get new numbers.
-    fn number(w: &Win, rid: &[i32]) -> usize {
+    fn number(w: &Win, p: &Part) -> usize {
         let mut all = lock(&ITEMS);
         let items = all.entry((w.h, w.pid)).or_default();
-        if let Some(i) = items.iter().position(|x| x == rid) {
-            return i + 1;
+        let now = Item { rid: p.rid.clone(), name: p.name.clone(), kind: p.kind.clone() };
+        match items.iter().position(|x| x.rid == p.rid) {
+            Some(i) => {
+                items[i] = now;
+                i + 1
+            }
+            None => {
+                items.push(now);
+                items.len()
+            }
         }
-        items.push(rid.to_vec());
-        items.len()
     }
 
     pub(super) struct Part {
@@ -506,7 +519,7 @@ mod win {
 
     // Menus and drop-down lists are often windows of their own.
     fn popups(w: &Win) -> impl Iterator<Item = isize> + '_ {
-        top_windows().into_iter().filter(|&h| h != w.h && shown(h) && pid_of(h) == w.pid && (text_of(h, true) == "#32768" || (root(h, GA_ROOTOWNER) == w.h && text_of(h, false).is_empty())))
+        top_windows().into_iter().filter(|&h| h != w.h && shown(h) && [w.pid, w.app_pid].contains(&pid_of(h)) && (text_of(h, true) == "#32768" || (root(h, GA_ROOTOWNER) == w.h && text_of(h, false).is_empty())))
     }
 
     fn password(el: &UIElement) -> bool {
@@ -555,12 +568,16 @@ mod win {
             return Some(vec![part(true, "password".into(), format!("password field{label} (closed)"))]);
         }
         let mut line = format!("{word}{label}");
-        match ct {
-            T::CheckBox => {
-                if let Ok(s) = el.get_pattern::<UITogglePattern>().and_then(|p| p.get_toggle_state()) {
-                    line += if s == ToggleState::On { " (on)" } else { " (off)" };
-                }
+        if matches!(ct, T::CheckBox | T::Button | T::SplitButton | T::MenuItem) {
+            if let Ok(s) = el.get_pattern::<UITogglePattern>().and_then(|p| p.get_toggle_state()) {
+                line += match s {
+                    ToggleState::On => " (on)",
+                    ToggleState::Off => " (off)",
+                    ToggleState::Indeterminate => " (mixed)",
+                };
             }
+        }
+        match ct {
             T::RadioButton | T::ListItem | T::TabItem | T::TreeItem | T::DataItem => {
                 if el.get_pattern::<UISelectionItemPattern>().and_then(|p| p.is_selected()).unwrap_or(false) {
                     line += " (selected)";
@@ -584,7 +601,7 @@ mod win {
     }
 
     // Everything the user can see in the window, in reading order.
-    pub(super) fn snapshot(c: &Call, w: &Win) -> Res<Vec<Part>> {
+    pub(super) fn snapshot(c: &Call, w: &Win, only: Option<&[i32]>) -> Res<Vec<Part>> {
         let fail = |_| "Monk AI could not read that window.".to_string();
         let a = auto()?;
         let cache = a.create_cache_request().map_err(fail)?;
@@ -607,20 +624,27 @@ mod win {
                 if el.is_cached_offscreen().unwrap_or(false) || !el.is_cached_enabled().unwrap_or(true) {
                     continue;
                 }
-                out.extend(describe(&el).unwrap_or_default());
+                if only.is_none_or(|rid| el.get_runtime_id().is_ok_and(|r| r == rid)) {
+                    out.extend(describe(&el).unwrap_or_default());
+                }
             }
         }
         Ok(out)
     }
 
     pub(super) fn find(c: &Call, w: &Win, n: i64) -> Res<Part> {
-        let rid = usize::try_from(n - 1).ok().and_then(|i| lock(&ITEMS).get(&(w.h, w.pid))?.get(i).cloned());
-        let Some(rid) = rid else { return Err("There is no such number. Use app.look on this window first.".into()) };
-        snapshot(c, w)?.into_iter().find(|p| p.usable && p.rid == rid).ok_or_else(|| GONE.into())
+        let item = usize::try_from(n - 1).ok().and_then(|i| lock(&ITEMS).get(&(w.h, w.pid))?.get(i).map(|x| (x.rid.clone(), x.name.clone(), x.kind.clone())));
+        let Some((rid, name, kind)) = item else { return Err("There is no such number. Use app.look on this window first.".into()) };
+        let p = snapshot(c, w, Some(&rid))?.into_iter().find(|p| p.usable).ok_or(GONE)?;
+        // Lists reuse their rows: the number means what was shown under it, nothing else.
+        if p.name != name || p.kind != kind {
+            return Err("The window changed since it was looked at. Look again.".into());
+        }
+        Ok(p)
     }
 
     fn shown_line(w: &Win, p: &Part) -> String {
-        if p.usable && !p.rid.is_empty() { format!("{} {}", number(w, &p.rid), p.line) } else { p.line.clone() }
+        if p.usable && !p.rid.is_empty() { format!("{} {}", number(w, p), p.line) } else { p.line.clone() }
     }
 
     fn look(c: &Call, args: &Value) -> Res<Did> {
@@ -629,11 +653,11 @@ mod win {
             unsafe { ShowWindow(hw(w.h), SW_SHOWNOACTIVATE) };
             c.sleep(500)?;
         }
-        let mut parts = snapshot(c, &w)?;
+        let mut parts = snapshot(c, &w, None)?;
         // Some programs only build their list once somebody asks for it.
         if parts.iter().filter(|p| p.usable).count() < 3 {
             c.sleep(1000)?;
-            parts = snapshot(c, &w)?;
+            parts = snapshot(c, &w, None)?;
         }
         let words: Vec<String> = args["find"].as_str().unwrap_or("").to_lowercase().split_whitespace().map(String::from).collect();
         let (mut out, mut numbered, mut text, mut left) = (Vec::new(), 0, 0, 0);
@@ -687,7 +711,7 @@ mod win {
         windows: Vec<isize>,
     }
     fn before(c: &Call, w: &Win) -> Res<Before> {
-        Ok(Before { lines: snapshot(c, w)?.into_iter().map(|p| p.line).collect(), windows: top_windows().into_iter().filter(|&h| listed(h)).collect() })
+        Ok(Before { lines: snapshot(c, w, None)?.into_iter().map(|p| p.line).collect(), windows: top_windows().into_iter().filter(|&h| listed(h)).collect() })
     }
 
     // The positions in now that were not there before, counting doubles.
@@ -717,7 +741,7 @@ mod win {
             if unsafe { IsWindow(hw(w.h)) == 0 || IsWindowVisible(hw(w.h)) == 0 } {
                 break;
             }
-            parts = snapshot(c, w).unwrap_or_default();
+            parts = snapshot(c, w, None).unwrap_or_default();
             let lines: Vec<String> = parts.iter().map(|p| p.line.clone()).collect();
             let still = round > 0 && lines == last;
             last = lines;
@@ -736,16 +760,16 @@ mod win {
             out.push("The window closed.".into());
         } else {
             let new = fresh(&old.lines, &last);
-            out.extend(new.iter().map(|&i| format!("Now: {}", shown_line(w, &parts[i]))));
+            out.extend(new.iter().take(15usize.saturating_sub(out.len())).map(|&i| format!("Now: {}", shown_line(w, &parts[i]))));
             if new.is_empty() {
                 out.extend(fresh(&last, &old.lines).iter().map(|&i| format!("Gone: {}", old.lines[i])));
             }
+            if new.len() > 15 {
+                out.truncate(14);
+                out.push("More changed. Use app.look.".into());
+            }
         }
-        if out.len() > 15 {
-            let more = out.len() - 14;
-            out.truncate(14);
-            out.push(format!("{more} more changes. Use app.look."));
-        }
+        out.truncate(15);
         Ok(if out.is_empty() { "Nothing changed.".into() } else { out.join("\n") })
     }
 
@@ -758,27 +782,30 @@ mod win {
         let old = before(c, &w)?;
         let p = same(c, &w, args)?;
         c.act()?;
-        invoke(&p)?;
-        done(changes(c, &w, &old)?)
+        let sure = invoke(&p)?;
+        let what = changes(c, &w, &old)?;
+        done(if sure { what } else { format!("The program did not confirm the press.\n{what}") })
     }
 
-    // By pattern: works behind other windows and leaves the mouse alone.
-    fn invoke(p: &Part) -> Res<()> {
+    // By pattern: works behind other windows and leaves the mouse alone. Only one action is ever tried, because one that
+    // reports an error may still have happened. False: it reported one.
+    fn invoke(p: &Part) -> Res<bool> {
         let el = &p.el;
-        let toggle = || el.get_pattern::<UITogglePattern>().and_then(|x| x.toggle());
-        let select = || el.get_pattern::<UISelectionItemPattern>().and_then(|x| x.select());
-        let push = || el.get_pattern::<UIInvokePattern>().and_then(|x| x.invoke());
+        let toggle = || el.get_pattern::<UITogglePattern>().ok().map(|x| x.toggle());
+        let select = || el.get_pattern::<UISelectionItemPattern>().ok().map(|x| x.select());
+        let push = || el.get_pattern::<UIInvokePattern>().ok().map(|x| x.invoke());
         let unfold = || {
-            let x = el.get_pattern::<UIExpandCollapsePattern>()?;
-            if x.get_state()? == ExpandCollapseState::Expanded { x.collapse() } else { x.expand() }
+            let x = el.get_pattern::<UIExpandCollapsePattern>().ok()?;
+            Some(if x.get_state().ok()? == ExpandCollapseState::Expanded { x.collapse() } else { x.expand() })
         };
-        let old = || el.get_pattern::<UILegacyIAccessiblePattern>().and_then(|x| x.do_default_action());
+        let old = || el.get_pattern::<UILegacyIAccessiblePattern>().ok().map(|x| x.do_default_action());
         let first = match p.kind.as_str() {
             "checkbox" => toggle(),
             "radiobutton" | "listitem" | "tabitem" | "treeitem" | "dataitem" => select(),
             _ => push(),
         };
-        first.or_else(|_| push()).or_else(|_| toggle()).or_else(|_| unfold()).or_else(|_| select()).or_else(|_| old()).map_err(|_| "That item cannot be pressed this way. Use app.picture and app.click.".into())
+        let did = first.or_else(push).or_else(toggle).or_else(unfold).or_else(select).or_else(old);
+        did.map(|r| r.is_ok()).ok_or_else(|| "That item cannot be pressed this way. Use app.picture and app.click.".into())
     }
 
     // ---- Typing and keys
@@ -902,6 +929,9 @@ mod win {
         // Many fields end their value with a line break of their own; kept, an added text would land after it.
         let had = plain(&read().unwrap_or_default());
         let want = if add { format!("{had}{text}") } else { text.clone() };
+        if pattern.is_none() && text.chars().count() > KEYS_MAX {
+            return Err(format!("This field takes at most {KEYS_MAX} characters at a time."));
+        }
         c.act()?;
         // The old Windows text box only breaks a line on the pair.
         let set = if multiline { want.replace('\n', "\r\n") } else { want.clone() };
@@ -909,6 +939,9 @@ mod win {
             // By keys. Enter and Tab can send or leave, so only a real many-line box gets Enter and nothing gets Tab.
             if text.contains('\t') || (text.contains('\n') && !multiline) {
                 return Err("This field can only be typed into key by key, so text with a line break or a tab was not typed.".into());
+            }
+            if text.chars().count() > KEYS_MAX {
+                return Err(format!("This field takes at most {KEYS_MAX} characters at a time."));
             }
             bring_forward(c, w.h)?;
             el.set_focus().map_err(|_| "Nothing was typed: that field would not take the keyboard.")?;
@@ -1074,6 +1107,7 @@ mod win {
         let Some((pw, ph, s)) = seen else { return Err("Take a picture of the window first.".into()) };
         bring_forward(c, w.h)?;
         c.sleep(200)?;
+        let old = before(c, &w)?;
         let r = rect(w.h)?;
         if (r.right - r.left, r.bottom - r.top) != (pw, ph) {
             return Err("The window changed size since the picture. Take a new one.".into());
@@ -1082,7 +1116,6 @@ mod win {
         if x < 0 || y < 0 || at.0 >= r.right || at.1 >= r.bottom {
             return Err("That point is outside the picture.".into());
         }
-        let old = before(c, &w)?;
         let was = cursor();
         c.sleep(150)?;
         let moved = || "Your mouse moved, so Monk AI did not go on. Check the window before trying again.".to_string();
@@ -1268,7 +1301,7 @@ mod win {
             let h = calc.h;
             let (x, y) = run(NO, 20, move |c| {
                 let w = window(c, h as i64)?;
-                let p = snapshot(c, &w)?.into_iter().find(|p| p.name == "One").ok_or("no One")?;
+                let p = snapshot(c, &w, None)?.into_iter().find(|p| p.name == "One").ok_or("no One")?;
                 let b = p.el.get_bounding_rectangle().map_err(|e| e.to_string())?;
                 let (r, s) = (rect(h)?, pic["scale"].as_f64().unwrap());
                 Ok(((((b.get_left() + b.get_right()) / 2 - r.left) as f64 * s) as i64, (((b.get_top() + b.get_bottom()) / 2 - r.top) as f64 * s) as i64))
@@ -1283,6 +1316,10 @@ mod win {
         #[ignore]
         fn typing_goes_only_where_it_was_meant() {
             let map = Started::new("Character Map");
+            let seen = looked(map.h);
+            let view = nth(&seen, "checkbox \"Advanced view\" (off)");
+            assert!(act("app.press", json!({ "window": map.h, "n": view })).unwrap().contains("\"Advanced view\" (on)"));
+            assert!(act("app.press", json!({ "window": map.h, "n": view })).unwrap().contains("\"Advanced view\" (off)"));
             let seen = looked(map.h);
             let line = seen.lines().find(|l| l.contains("field \"Characters to copy")).expect("no field");
             let n: i64 = line.split(' ').next().unwrap().parse().unwrap();
