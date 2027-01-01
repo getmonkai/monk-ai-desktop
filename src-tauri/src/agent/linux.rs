@@ -232,7 +232,8 @@ fn assignment(s: &str) -> Option<(&str, &str)> {
     s.split_once('=').filter(|(k, _)| !k.is_empty() && !k.starts_with('-') && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
-// What really starts. None: a wrapper that hides which program it is, so jobs do not use it.
+// What really starts. None: a wrapper that hides which program it is, or one that cannot be kept off the user's screen, so
+// jobs do not use it.
 fn unwrap(mut argv: Vec<String>) -> Option<Start> {
     let mut env = Vec::new();
     let mut head = file_name(argv.first()?);
@@ -250,17 +251,15 @@ fn unwrap(mut argv: Vec<String>) -> Option<Start> {
         }
     }
     let names = match head.as_str() {
-        "sh" | "bash" | "dash" | "zsh" | "fish" | "pkexec" | "sudo" | "gksu" | "gksudo" | "su" | "systemd-run" | "nohup" | "nice" | "setsid" | "xdg-open" | "gio" | "gtk-launch" | "dbus-run-session" | "dbus-launch" | "wine" | "xargs" | "timeout" | "stdbuf" => return None,
+        // Snap gives a program the user's own runtime folder again, and with it the way to the user's screen.
+        // shortcut: no snaps (Ubuntu's Firefox is one). Allow them once one is proven to stay on the private display.
+        "snap" | "sh" | "bash" | "dash" | "zsh" | "fish" | "pkexec" | "sudo" | "gksu" | "gksudo" | "su" | "systemd-run" | "nohup" | "nice" | "setsid" | "xdg-open" | "gio" | "gtk-launch" | "dbus-run-session" | "dbus-launch" | "wine" | "xargs" | "timeout" | "stdbuf" => return None,
         "flatpak" => {
             let run = argv.iter().position(|a| a == "run")?;
             let command = argv[run + 1..].iter().find_map(|a| a.strip_prefix("--command=")).map(file_name);
             let id = argv[run + 1..].iter().find(|a| !a.starts_with('-') && !a.starts_with('@'))?;
             let short = id.rsplit('.').next()?.to_string();
             std::iter::once(command.unwrap_or_else(|| short.clone())).chain([short]).collect()
-        }
-        "snap" => {
-            argv.get(1).filter(|a| *a == "run")?;
-            vec![argv[2..].iter().find(|a| !a.starts_with('-'))?.clone()]
         }
         h if interpreter(h) => {
             let script = argv.get(1).filter(|a| !a.starts_with('-'))?;
@@ -280,6 +279,16 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| runs(p))
 }
 
+// A snap, or a small script that starts one (as Ubuntu does for Firefox).
+fn is_snap(path: &Path) -> bool {
+    if path.starts_with("/snap") || std::fs::canonicalize(path).is_ok_and(|p| p.file_name().is_some_and(|f| f == "snap")) {
+        return true;
+    }
+    let mut head = [0u8; 4096];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    head.starts_with(b"#!") && String::from_utf8_lossy(&head[..n]).contains("/snap/bin/")
+}
+
 // One entry as apps.rs knows programs. file: empty when jobs cannot start it; line: the arguments and variables.
 fn app_of(e: Shortcut) -> Option<App> {
     if !e.try_exec.is_empty() && find_in_path(&e.try_exec).is_none() {
@@ -287,10 +296,14 @@ fn app_of(e: Shortcut) -> Option<App> {
     }
     let argv = arguments(&e.exec, &e.name)?;
     let first = file_name(&argv[0]);
-    let Some(mut start) = unwrap(argv) else { return Some(App { exe: alias(&first), name: e.name, file: String::new(), line: String::new() }) };
+    let refused = |name: String| Some(App { exe: alias(&first), name, file: String::new(), line: String::new() });
+    let Some(mut start) = unwrap(argv) else { return refused(e.name) };
     let path = find_in_path(&start.argv[0])?;
+    if is_snap(&path) {
+        return refused(e.name);
+    }
     // A link under another name (x-terminal-emulator and the like) counts under both. Snap's links all point to snap itself.
-    if let Some(real) = std::fs::canonicalize(&path).ok().map(|p| alias(&file_name(&p.to_string_lossy()))).filter(|r| *r != "snap" && !interpreter(r)) {
+    if let Some(real) = std::fs::canonicalize(&path).ok().map(|p| alias(&file_name(&p.to_string_lossy()))).filter(|r| !interpreter(r)) {
         start.names.push(real);
     }
     start.argv[0] = path.to_string_lossy().into_owned();
@@ -474,7 +487,7 @@ pub fn facts(action: &str, args: &mut Value) -> Res<Option<(String, String)>> {
         // Closed programs are the gate's to refuse, in its own words.
         if gate::closed_app(&app.exe, &app.name, &[]).is_none() {
             if app.file.is_empty() {
-                return Err(format!("{} starts through a script Monk AI cannot see into, so jobs do not use it.", app.name));
+                return Err(format!("{} starts in a way Monk AI cannot keep in the background, so jobs do not use it.", app.name));
             }
             free(host().pid(), &app.name, &app.exe)?;
         }
@@ -522,6 +535,23 @@ static DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn missing(what: &str, package: &str) -> String {
     format!("Monk AI needs {what} to use programs unseen. Install the package {package} and try again.")
+}
+
+// A list like PATH without what points into the AppImage. None: nothing is left.
+fn without(image: &str, value: &str) -> Option<String> {
+    let kept: Vec<&str> = value.split(':').filter(|p| !p.starts_with(image)).collect();
+    Some(kept.join(":")).filter(|k| !k.is_empty())
+}
+
+// From an AppImage, Monk AI's own libraries must not reach other programs.
+fn outside_appimage(c: &mut Command) {
+    let Some(image) = std::env::var("APPDIR").ok().filter(|i| !i.is_empty()) else { return };
+    for (k, v) in std::env::vars().filter(|(_, v)| v.contains(&image)) {
+        match without(&image, &v) {
+            Some(kept) => c.env(k, kept),
+            None => c.env_remove(k),
+        };
+    }
 }
 
 // A child that ends when the helper does, however it ends. Only for the main thread, which lives as long as the helper.
@@ -618,6 +648,7 @@ fn start_desk() -> Res<Desk> {
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&auth).and_then(|mut f| f.write_all(&authority(&cookie))).map_err(|_| NO)?;
 
     let mut server = xvfb();
+    outside_appimage(&mut server);
     server.args(["-screen", "0", &format!("{}x{}x24", SCREEN.0, SCREEN.1), "-auth"]).arg(&auth);
     let mut server = tied(&mut server).spawn().map_err(|_| missing("Xvfb", "xvfb (Fedora: xorg-x11-server-Xvfb)"))?;
     let number: u32 = first_line(server.stdout.take().ok_or(NO)?).and_then(|l| l.parse().ok()).ok_or(NO)?;
@@ -628,6 +659,7 @@ fn start_desk() -> Res<Desk> {
     env.extend(FIXED.iter().map(|(k, v)| (k.to_string(), v.to_string())));
 
     let mut bus = Command::new("dbus-daemon");
+    outside_appimage(&mut bus);
     bus.args(["--nofork", "--nopidfile", "--print-address=1"]).arg(format!("--config-file={}", text(&bus_config(&dir)?))).envs(env.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut bus = tied(&mut bus).spawn().map_err(|_| missing("D-Bus", "dbus (Fedora: dbus-daemon)"))?;
     let address = first_line(bus.stdout.take().ok_or(NO)?).ok_or(NO)?;
@@ -716,6 +748,10 @@ pub fn serve() {
         stop.store(false, SeqCst);
         let (action, mut args) = (v["action"].as_str().unwrap_or("").to_string(), v["args"].clone());
         let halted = || stop.load(SeqCst);
+        // A private display that died takes its programs with it: end here, and the next call starts afresh.
+        if DESK.get().is_some_and(|d| d.x.get_input_focus().ok().and_then(|c| c.reply().ok()).is_none()) {
+            break;
+        }
         let out = desk().and_then(|d| match v["op"].as_str() {
             Some("facts") => {
                 let mut a = args.clone();
@@ -910,14 +946,7 @@ impl Desk {
             c.act()?;
             let mut p = Command::new(&argv[0]);
             p.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            // From an AppImage, Monk AI's own libraries must not reach other programs.
-            if let Ok(image) = std::env::var("APPDIR") {
-                for (k, v) in std::env::vars() {
-                    if v.contains(&image) {
-                        p.env_remove(k);
-                    }
-                }
-            }
+            outside_appimage(&mut p);
             for k in USERS_OWN {
                 p.env_remove(k);
             }

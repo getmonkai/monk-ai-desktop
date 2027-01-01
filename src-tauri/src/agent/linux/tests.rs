@@ -38,17 +38,26 @@ fn wrappers_are_seen_through_or_refused() {
     let is = |s: &str, want: &[&str]| assert_eq!(names(s).unwrap(), want, "{s}");
     is("/usr/bin/flatpak run --branch=stable --arch=aarch64 --command=keepassxc --file-forwarding org.keepassxc.KeePassXC @@ %f @@", &["keepassxc", "keepassxc"]);
     is("flatpak run org.gnome.Nautilus", &["nautilus", "nautilus"]);
-    is("env BAMF_DESKTOP_FILE_HINT=/x/firefox.desktop /snap/bin/firefox %u", &["firefox"]);
-    is("snap run --x gimp", &["gimp"]);
+    is("env BAMF_DESKTOP_FILE_HINT=/x/gimp.desktop /usr/bin/gimp %u", &["gimp"]);
     is("python3 /usr/share/tool/tool.py", &["tool.py"]);
     is("/usr/bin/google-chrome-stable %U", &["chrome"]);
     is("libreoffice --writer", &["soffice.bin"]);
-    for unclear in ["sh -c 'x'", "bash /x.sh", "env -u A x", "env A=1", "env env x", "pkexec gparted", "python3 -c x", "python3 -m x", "java -jar x.jar", "xdg-open http://x", "wine x.exe", "flatpak list"] {
+    for unclear in ["snap run gimp", "sh -c 'x'", "bash /x.sh", "env -u A x", "env A=1", "env env x", "pkexec gparted", "python3 -c x", "python3 -m x", "java -jar x.jar", "xdg-open http://x", "wine x.exe", "flatpak list"] {
         assert!(names(unclear).is_none(), "{unclear}");
     }
     // A shortcut cannot point a program back at the user's screen.
     let (_, argv, env) = u("env DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 GDK_BACKEND=wayland XDG_RUNTIME_DIR=/run/user/1 LANG=C mousepad").unwrap();
     assert_eq!((argv.as_str(), env), ("mousepad", vec![("LANG".to_string(), "C".to_string())]));
+}
+
+#[test]
+fn snaps_and_the_appimage_are_kept_out() {
+    let file = std::env::temp_dir().join(format!("monk-desktop-shim-{:x}", rand::random::<u64>()));
+    std::fs::write(&file, "#!/bin/sh\nexec /snap/bin/firefox \"$@\"\n").unwrap();
+    assert!(is_snap(&file) && is_snap(Path::new("/snap/bin/firefox")) && !is_snap(Path::new("/bin/ls")));
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(without("/tmp/.mount_x", "/tmp/.mount_x/usr/bin:/usr/bin").as_deref(), Some("/usr/bin"));
+    assert_eq!(without("/tmp/.mount_x", "/tmp/.mount_x/usr/lib"), None);
 }
 
 #[test]
@@ -367,6 +376,23 @@ fn typing_by_keys() {
     let (wide, high) = picture(ask);
     say(act("app.click", json!({ "window": ask, "x": wide / 2, "y": high / 2 })));
     assert!(press(ask, "button \"OK\"").contains("The window closed."));
+    end_of_job();
+    w.end();
+}
+
+#[test]
+#[ignore]
+fn a_display_that_dies_is_replaced() {
+    let user = User::new();
+    let w = user.watch("dead display");
+    opened("Mousepad");
+    let helper = host().pid().unwrap();
+    let xvfb = processes().find(|&p| below(p, helper) && program(p).as_deref() == Some("xvfb")).unwrap();
+    unsafe { libc::kill(xvfb as i32, libc::SIGKILL) };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(say(act("apps.list", json!({}))).starts_with("no: Monk AI lost that program."));
+    assert!(say(act("apps.list", json!({}))).starts_with("Jobs have no programs open yet."));
+    assert_ne!(host().pid(), Some(helper));
     end_of_job();
     w.end();
 }
