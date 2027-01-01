@@ -60,7 +60,7 @@ Agents can search the web, write notes and set reminders. The first time an agen
 
 **"Windows protected your PC"?** The Windows installer is not signed. If you downloaded it from the links above, choose **More info**, then **Run anyway**.
 
-**Mac will not open it?** Try to open it once. Then go to System Settings, Privacy & Security, and choose **Open Anyway**.
+**On a Mac:** the app is signed, and checked by Apple. Drag it to Applications and open it. The first time, your Mac asks if you want to open an app from the internet.
 
 **AppImage does not start?** Run `chmod +x` on the file first.
 
