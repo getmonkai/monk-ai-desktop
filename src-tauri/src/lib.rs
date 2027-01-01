@@ -15,6 +15,7 @@ mod imported;
 mod catalog;
 mod mirror;
 mod chat;
+mod agent;
 mod tasks;
 mod web;
 mod attach;

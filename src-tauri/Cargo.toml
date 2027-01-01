@@ -52,6 +52,7 @@ lopdf = { version = "0.42", default-features = false }
 tauri-plugin-updater = { version = "2", default-features = false, features = ["native-tls", "zip"] }
 
 [target.'cfg(windows)'.dependencies]
+uiautomation = "0.26.0"
 windows-sys = { version = "0.59", features = ["Win32_System_Power"] }
 
 [profile.release]

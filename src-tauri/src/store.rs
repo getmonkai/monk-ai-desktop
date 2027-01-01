@@ -49,7 +49,7 @@ fn raw_key(key: &Key) -> String {
     format!("x'{}'", key.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
-fn keyed(path: &Path, key: &Key) -> rusqlite::Result<Connection> {
+pub(crate) fn keyed(path: &Path, key: &Key) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.execute_batch(&format!("PRAGMA key = \"{}\";", raw_key(key)))?;
     // The first read says whether the key fits.

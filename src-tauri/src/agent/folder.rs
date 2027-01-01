@@ -1,0 +1,284 @@
+// Files in the folders the user picked for a job. Every change returns what was there before, for Undo.
+use std::path::{Component, Path, PathBuf};
+
+const READ_MAX: u64 = 1024 * 1024;
+pub const KEEP_MAX: u64 = 20 * 1024 * 1024;
+const SEEN_MAX: usize = 20_000;
+const SKIP: [&str; 6] = [".git", "node_modules", "target", "dist", "build", ".venv"];
+
+// A file as it was before a step. before None: it was not there. after None: the step took it away.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Before {
+    pub path: PathBuf,
+    pub before: Option<Vec<u8>>,
+    pub after: Option<String>,
+}
+
+pub fn hash(b: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+// Keys and passwords are never shown to a model, and Git's own folder is changed only through Git.
+fn private(p: &Path) -> bool {
+    let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let ext = n.rsplit('.').next().unwrap_or("");
+    n.starts_with(".env") || n.starts_with("id_rsa") || n.starts_with("id_ed25519") || [".npmrc", ".netrc", ".git-credentials", "credentials.json", ".pypirc"].contains(&n.as_str()) || ["pem", "key", "p8", "p12", "pfx", "kdbx", "keystore", "jks"].contains(&ext)
+        || p.components().any(|c| [".git", ".ssh", ".aws", ".gnupg"].contains(&c.as_os_str().to_string_lossy().to_lowercase().as_str()))
+}
+
+// Where a name from the model points, and the picked folder it is in. Links are followed first, so none can lead outside.
+pub fn place(folders: &[PathBuf], name: &str) -> Result<(PathBuf, PathBuf), String> {
+    let out = || format!("\"{name}\" is not in a folder you picked for this job.");
+    let first = folders.first().ok_or_else(|| "This job has no folder.".to_string())?;
+    let asked = Path::new(name.trim());
+    let full = if asked.is_absolute() { asked.to_path_buf() } else { first.join(asked) };
+    // "file.txt:hidden" is a second, hidden file on Windows.
+    let odd = full.components().any(|c| matches!(c, Component::ParentDir) || matches!(c, Component::Normal(x) if x.to_string_lossy().contains(':')));
+    if odd {
+        return Err(out());
+    }
+    let near = full.ancestors().find(|a| a.symlink_metadata().is_ok()).ok_or_else(out)?;
+    let real = near.canonicalize().map_err(|_| out())?;
+    let real = match full.strip_prefix(near) {
+        Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+        _ => real,
+    };
+    let root = folders.iter().find(|f| f.canonicalize().is_ok_and(|c| real.starts_with(c))).ok_or_else(out)?;
+    if private(&real) {
+        return Err("Files with keys or passwords are closed to jobs.".into());
+    }
+    Ok((real, root.clone()))
+}
+
+pub fn read(p: &Path, from: usize, lines: usize) -> Result<String, String> {
+    if p.metadata().map_err(|_| "There is no such file.")?.len() > READ_MAX {
+        return Err("That file is over 1 MB, too big to read.".into());
+    }
+    let t = std::fs::read_to_string(p).map_err(|_| "That file is not text.".to_string())?;
+    let total = t.lines().count();
+    let from = from.max(1);
+    let part: Vec<&str> = t.lines().skip(from - 1).take(lines).collect();
+    let end = from - 1 + part.len();
+    Ok(if end < total { format!("{}\n[Lines {from} to {end} of {total}]", part.join("\n")) } else { part.join("\n") })
+}
+
+fn walk(dir: &Path, f: &mut impl FnMut(&Path, bool) -> bool) {
+    let (mut stack, mut seen) = (vec![dir.to_path_buf()], 0);
+    while let Some(d) = stack.pop() {
+        let mut all: Vec<_> = std::fs::read_dir(&d).into_iter().flatten().flatten().collect();
+        all.sort_by_key(|e| e.file_name());
+        for e in all {
+            seen += 1;
+            let Ok(t) = e.file_type() else { continue };
+            let p = e.path();
+            if seen > SEEN_MAX {
+                return;
+            }
+            if t.is_symlink() || SKIP.contains(&e.file_name().to_string_lossy().as_ref()) || private(&p) {
+                continue;
+            }
+            if !f(&p, t.is_dir()) {
+                return;
+            }
+            if t.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+}
+
+fn shown(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
+}
+
+pub fn list(dir: &Path) -> Result<String, String> {
+    if !dir.is_dir() {
+        return Err("That is not a folder.".into());
+    }
+    let mut out = vec![];
+    walk(dir, &mut |p, is_dir| {
+        out.push(format!("{}{}", shown(dir, p), if is_dir { "/" } else { "" }));
+        out.len() < 200
+    });
+    out.sort();
+    Ok(if out.is_empty() { "The folder is empty.".into() } else { out.join("\n") })
+}
+
+pub fn search(dir: &Path, what: &str) -> Result<String, String> {
+    let w = what.trim().to_lowercase();
+    if w.is_empty() {
+        return Err("Say what to search for.".into());
+    }
+    let mut out: Vec<String> = vec![];
+    walk(dir, &mut |p, is_dir| {
+        if is_dir {
+            return true;
+        }
+        let name = shown(dir, p);
+        if name.to_lowercase().contains(&w) {
+            out.push(name.clone());
+        }
+        if p.metadata().is_ok_and(|m| m.len() <= READ_MAX) {
+            if let Ok(t) = std::fs::read_to_string(p) {
+                for (i, l) in t.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&w)).take(5) {
+                    out.push(format!("{name}:{}: {}", i + 1, l.trim().chars().take(200).collect::<String>()));
+                }
+            }
+        }
+        out.len() < 60
+    });
+    Ok(if out.is_empty() { format!("Nothing found for \"{what}\".") } else { out.join("\n") })
+}
+
+fn now(p: &Path) -> Result<Option<Vec<u8>>, String> {
+    match p.metadata() {
+        Err(_) => Ok(None),
+        Ok(m) if m.is_dir() => Err("That is a folder, not a file.".into()),
+        Ok(m) if m.len() > KEEP_MAX => Err("That file is over 20 MB. Undo could not keep it, so it was left alone.".into()),
+        Ok(_) => std::fs::read(p).map(Some).map_err(|_| "The computer could not read that file.".into()),
+    }
+}
+
+// What a step is about to do. Worked out before anything is written, so the earlier version is saved first.
+pub struct Plan {
+    pub keep: Vec<Before>,
+    write: Vec<(PathBuf, Option<Vec<u8>>)>,
+    pub said: String,
+}
+
+pub fn plan_write(p: &Path, text: &str) -> Result<Plan, String> {
+    let before = now(p)?;
+    let said = if before.is_some() { "Saved the file." } else { "Made the file." };
+    Ok(Plan { keep: vec![Before { path: p.into(), before, after: Some(hash(text.as_bytes())) }], write: vec![(p.into(), Some(text.as_bytes().to_vec()))], said: said.into() })
+}
+
+pub fn plan_edit(p: &Path, old: &str, new: &str) -> Result<Plan, String> {
+    let before = now(p)?.ok_or("There is no such file.")?;
+    let t = String::from_utf8(before).map_err(|_| "That file is not text.")?;
+    // Files from Windows end lines with two characters, and models write one.
+    let crlf = t.contains("\r\n");
+    let fit = |s: &str| if crlf { s.replace("\r\n", "\n").replace('\n', "\r\n") } else { s.to_string() };
+    let (old, new) = (fit(old), fit(new));
+    match t.matches(old.as_str()).count() {
+        _ if old.is_empty() => Err("Say which text to replace.".into()),
+        0 => Err("That text is not in the file. Read the file again and copy it exactly.".into()),
+        1 => plan_write(p, &t.replacen(old.as_str(), &new, 1)).map(|x| Plan { said: "Changed the file.".into(), ..x }),
+        n => Err(format!("That text is in the file {n} times. Include more of the text around it.")),
+    }
+}
+
+pub fn plan_move(from: &Path, to: &Path) -> Result<Plan, String> {
+    if to.exists() {
+        return Err("There is already a file with that name.".into());
+    }
+    let b = now(from)?.ok_or("There is no such file.")?;
+    let h = hash(&b);
+    Ok(Plan { keep: vec![Before { path: from.into(), before: Some(b.clone()), after: None }, Before { path: to.into(), before: None, after: Some(h) }], write: vec![(to.into(), Some(b)), (from.into(), None)], said: "Moved the file.".into() })
+}
+
+pub fn plan_delete(p: &Path) -> Result<Plan, String> {
+    let b = now(p)?.ok_or("There is no such file.")?;
+    Ok(Plan { keep: vec![Before { path: p.into(), before: Some(b), after: None }], write: vec![(p.into(), None)], said: "Deleted the file.".into() })
+}
+
+fn put(p: &Path, b: Option<&[u8]>) -> Result<(), String> {
+    let no = |_| "The computer could not write that file.".to_string();
+    let Some(b) = b else { return std::fs::remove_file(p).map_err(no) };
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(no)?;
+    }
+    let tmp = p.with_file_name(format!(".monk-tmp-{}", std::process::id()));
+    std::fs::write(&tmp, b).and_then(|()| std::fs::rename(&tmp, p)).map_err(|e| {
+        std::fs::remove_file(&tmp).ok();
+        no(e)
+    })
+}
+
+impl Plan {
+    pub fn go(self) -> Result<String, String> {
+        for (p, b) in &self.write {
+            put(p, b.as_deref())?;
+        }
+        Ok(self.said)
+    }
+}
+
+// All or nothing: a file changed since by someone else stops the whole Undo.
+pub fn undo(all: &[Before]) -> Result<(), String> {
+    for b in all {
+        let is = now(&b.path)?;
+        if is.as_deref().map(hash) != b.after && is != b.before {
+            return Err(format!("\"{}\" was changed after that, so nothing was undone.", b.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+        }
+    }
+    for b in all {
+        if b.before.is_some() || b.path.exists() {
+            put(&b.path, b.before.as_deref())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("monk-agent-{}", hash(&crate::keys::new_key())[..12].to_string()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn names_cannot_leave_the_folder() {
+        let (d, other) = (dir(), dir());
+        std::fs::write(other.join("x.txt"), "x").unwrap();
+        let f = [d.clone()];
+        assert!(place(&f, "a/new.txt").is_ok());
+        for bad in ["../x.txt", "a/../../x", other.join("x.txt").to_str().unwrap(), ".env", "sub/.git/config", "my.pem", ".env.local"] {
+            assert!(place(&f, bad).is_err(), "{bad}");
+        }
+        #[cfg(windows)]
+        assert!(place(&f, "a.txt:hidden").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&other, d.join("link")).unwrap();
+            assert!(place(&f, "link/x.txt").is_err());
+        }
+    }
+
+    #[test]
+    fn edits_need_one_exact_match_and_undo_takes_them_back() {
+        let d = dir();
+        let p = d.join("a.txt");
+        std::fs::write(&p, "one\r\ntwo\r\none\r\n").unwrap();
+        assert!(plan_edit(&p, "one", "x").is_err());
+        assert!(plan_edit(&p, "zero", "x").is_err());
+        let plan = plan_edit(&p, "one\ntwo", "1\n2").unwrap();
+        let kept = plan.keep.clone();
+        plan.go().unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "1\r\n2\r\none\r\n");
+        undo(&kept).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\r\ntwo\r\none\r\n");
+    }
+
+    #[test]
+    fn undo_restores_deleted_and_moved_files_but_never_newer_work() {
+        let d = dir();
+        let (a, b) = (d.join("a.txt"), d.join("sub/b.txt"));
+        std::fs::write(&a, "hi").unwrap();
+        let m = plan_move(&a, &b).unwrap();
+        let kept = m.keep.clone();
+        m.go().unwrap();
+        assert!(!a.exists() && b.exists());
+        undo(&kept).unwrap();
+        assert!(a.exists() && !b.exists());
+        let del = plan_delete(&a).unwrap();
+        let kept = del.keep.clone();
+        del.go().unwrap();
+        std::fs::write(&a, "mine now").unwrap();
+        assert!(undo(&kept).is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "mine now");
+    }
+}

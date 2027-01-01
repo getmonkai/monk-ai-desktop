@@ -1,0 +1,235 @@
+// What a job may do (owner, 2026-12-31 and 2027-01-01). Decided here from the action itself, never from what the model says
+// about it. An action this file does not know is refused.
+use serde_json::Value;
+
+#[derive(Debug, PartialEq, Clone)]
+pub enum Need {
+    Free,
+    // One yes is enough for this scope, until outside text was read in the job.
+    Once(String),
+    Every(&'static str),
+    Never(&'static str),
+}
+
+// tainted: the job read text written by someone else. changed: it changed a file, so running the project runs its own code.
+pub struct Seen<'a> {
+    pub tainted: bool,
+    pub changed: bool,
+    // The site open now, and the programs and sites the user closed.
+    pub host: &'a str,
+    pub blocked: &'a [String],
+}
+
+// shortcut: English button names only; a button in another language that is not on this list counts as a normal one. Add the
+// languages of the app's users before this is switched on for them.
+const RISKY: [&str; 44] = [
+    "send", "post", "publish", "buy", "pay", "purchase", "order", "checkout", "subscribe", "donate", "transfer", "delete", "remove", "erase", "format", "reset", "uninstall", "install", "update", "sign", "log", "login", "submit", "confirm", "agree", "accept", "allow", "authorize", "approve", "share", "upload",
+    "invite", "reply", "call", "empty", "discard", "overwrite", "replace", "restart", "shut", "merge", "release", "yes", "book",
+];
+const TERMINALS: [&str; 20] = [
+    "cmd", "powershell", "powershell_ise", "pwsh", "windowsterminal", "wt", "conhost", "openconsole", "bash", "wsl", "mintty", "terminal", "iterm2", "gnome-terminal", "konsole", "xterm", "alacritty", "kitty", "regedit", "mmc",
+];
+const SECRETS: [&str; 13] = ["1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "nordpass", "protonpass", "enpass", "credentialuibroker", "consent", "securityhealthsystray", "keychain access"];
+const BROWSERS: [&str; 11] = ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "safari", "chromium", "iexplore", "zen"];
+
+fn words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
+pub fn risky(name: &str) -> bool {
+    let w = words(name);
+    // Without a name nobody can say what it does.
+    w.is_empty() || w.iter().any(|x| RISKY.contains(&x.as_str()))
+}
+
+fn bankish(s: &str) -> bool {
+    words(s).iter().any(|w| w.contains("bank") || ["paypal", "venmo", "zelle", "coinbase", "binance", "kraken", "fidelity", "schwab", "robinhood", "etrade"].contains(&w.as_str()))
+}
+
+pub fn closed_app(exe: &str, title: &str, blocked: &[String]) -> Option<&'static str> {
+    let exe = exe.to_lowercase();
+    let exe = exe.trim_end_matches(".exe").trim_end_matches(".app");
+    let t = title.to_lowercase();
+    if exe.is_empty() {
+        return Some("Monk AI could not tell which program that is.");
+    }
+    if exe.starts_with("monk-desktop") || exe == "monk ai" {
+        return Some("Monk AI does not use its own window.");
+    }
+    if TERMINALS.contains(&exe) {
+        return Some("Terminals are closed to jobs.");
+    }
+    if SECRETS.contains(&exe) || t.contains("windows security") || t.contains("user account control") {
+        return Some("Password managers and security windows are closed to jobs.");
+    }
+    if bankish(exe) || bankish(title) {
+        return Some("Banks and payment services are closed to jobs.");
+    }
+    blocked.iter().any(|b| b.to_lowercase() == exe).then_some("You closed this program to jobs.")
+}
+
+pub fn closed_host(host: &str, blocked: &[String]) -> Option<&'static str> {
+    let h = host.to_lowercase();
+    let local = h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.parse::<std::net::IpAddr>().is_ok() || h.starts_with('[') || !h.contains('.');
+    if local {
+        return Some("Addresses on this computer or network are closed to jobs.");
+    }
+    if bankish(&h) {
+        return Some("Banks and payment services are closed to jobs.");
+    }
+    blocked.iter().map(|b| b.to_lowercase()).any(|b| h == b || h.ends_with(&format!(".{b}"))).then_some("You closed this site to jobs.")
+}
+
+pub fn host_of(url: &str) -> Option<String> {
+    let u = reqwest::Url::parse(url).ok()?;
+    // A name in the address (https://bank.com@evil.com) is only there to mislead.
+    (["http", "https"].contains(&u.scheme()) && u.username().is_empty() && u.password().is_none()).then(|| u.host_str().map(str::to_lowercase))?
+}
+
+// folder: the picked folder the path is in, already checked (folder.rs). app: the program and title of the window, read from
+// the system by the caller, never from the model.
+pub fn need(action: &str, args: &Value, folder: Option<&str>, app: Option<(&str, &str)>, seen: &Seen) -> Need {
+    let s = |k: &str| args[k].as_str().unwrap_or("");
+    let n = match action {
+        "files.list" | "files.read" | "files.search" | "git.look" => if folder.is_some() { Need::Free } else { Need::Never("Jobs only work in folders you picked.") },
+        "files.write" | "files.edit" | "files.move" => match folder {
+            Some(f) => Need::Once(format!("edit:{f}")),
+            None => Need::Never("Jobs only work in folders you picked."),
+        },
+        "files.delete" => if folder.is_some() { Need::Every("It deletes a file.") } else { Need::Never("Jobs only work in folders you picked.") },
+        "project.test" => match folder {
+            Some(_) if seen.changed => Need::Every("It runs code that this job changed."),
+            Some(f) => Need::Once(format!("test:{f}")),
+            None => Need::Never("Jobs only work in folders you picked."),
+        },
+        "git.branch" | "git.commit" => match folder {
+            Some(f) => Need::Once(format!("git:{f}")),
+            None => Need::Never("Jobs only work in folders you picked."),
+        },
+        "git.push" => if folder.is_some() { Need::Every("It sends your work to GitHub.") } else { Need::Never("Jobs only work in folders you picked.") },
+        "github.look" => Need::Once("github".into()),
+        "cmd.run" => Need::Every("It runs a command."),
+        "apps.list" => Need::Free,
+        "app.open" | "app.look" | "app.press" | "app.type" | "app.key" | "app.picture" | "app.click" => {
+            let Some((exe, title)) = app else { return Need::Never("That window is not open.") };
+            if let Some(why) = closed_app(exe, title, seen.blocked) {
+                return Need::Never(why);
+            }
+            let exe = exe.to_lowercase();
+            let browser = BROWSERS.contains(&exe.trim_end_matches(".exe"));
+            match action {
+                "app.press" if s("kind") == "password" => Need::Never("Password boxes are closed to jobs."),
+                "app.type" if s("kind") == "password" => Need::Never("Password boxes are closed to jobs."),
+                "app.click" => Need::Every("A click on a picture can land on anything."),
+                "app.press" if risky(s("name")) => Need::Every("This button can send, buy, delete or change something."),
+                "app.key" => Need::Every("A key can send or delete something."),
+                "app.press" | "app.type" if browser => Need::Every("This browser is signed in as you."),
+                _ => Need::Once(format!("app:{exe}")),
+            }
+        }
+        "site.open" | "site.read" | "site.press" | "site.type" => {
+            let to = if action == "site.open" { host_of(s("url")) } else { Some(seen.host.to_string()).filter(|h| !h.is_empty()) };
+            let Some(host) = to else { return Need::Never("That is not a web address.") };
+            if let Some(why) = closed_host(&host, seen.blocked) {
+                return Need::Never(why);
+            }
+            match action {
+                "site.press" | "site.type" if s("kind") == "password" => Need::Never("Password boxes are closed to jobs. Sign in yourself in Monk AI's window."),
+                "site.press" if risky(s("name")) => Need::Every("This button can send, buy, delete or change something."),
+                "site.read" => Need::Free,
+                // Going on within the site that is open; the address itself could carry private things anywhere else.
+                "site.open" | "site.press" if host == seen.host && !s("url").contains('?') => Need::Once(format!("site:{host}")),
+                _ if seen.tainted => Need::Every("It sends something to a site after this job read text from outside."),
+                _ => Need::Once(format!("site:{host}")),
+            }
+        }
+        "mcp.call" => {
+            let (server, tool) = (s("server"), s("tool"));
+            if server.is_empty() || tool.is_empty() {
+                Need::Never("That tool does not exist.")
+            } else if risky(tool) || words(tool).iter().any(|w| ["execute", "exec", "run", "eval", "code", "script", "python", "shell", "command"].contains(&w.as_str())) {
+                Need::Every("This tool can run code, or send or delete something.")
+            } else {
+                Need::Once(format!("mcp:{server}:{tool}"))
+            }
+        }
+        _ => Need::Never("Jobs cannot do that."),
+    };
+    match n {
+        // Text from outside can try to give orders, so an earlier yes does not count any more. Reading on in the open site does.
+        Need::Once(ref scope) if seen.tainted && !(action.starts_with("site.") && *scope == format!("site:{}", seen.host) && action != "site.type") => Need::Every("This job read text from outside, so Monk AI asks each time."),
+        n => n,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NONE: Seen = Seen { tainted: false, changed: false, host: "", blocked: &[] };
+    fn every(n: Need) -> bool {
+        matches!(n, Need::Every(_))
+    }
+    fn never(n: Need) -> bool {
+        matches!(n, Need::Never(_))
+    }
+
+    #[test]
+    fn files_stay_in_picked_folders() {
+        assert_eq!(need("files.read", &json!({}), Some("C:/p"), None, &NONE), Need::Free);
+        assert!(never(need("files.read", &json!({}), None, None, &NONE)));
+        assert_eq!(need("files.edit", &json!({}), Some("C:/p"), None, &NONE), Need::Once("edit:C:/p".into()));
+        assert!(every(need("files.delete", &json!({}), Some("C:/p"), None, &NONE)));
+    }
+
+    #[test]
+    fn a_changed_project_asks_before_each_run() {
+        assert_eq!(need("project.test", &json!({}), Some("p"), None, &NONE), Need::Once("test:p".into()));
+        assert!(every(need("project.test", &json!({}), Some("p"), None, &Seen { changed: true, ..NONE })));
+    }
+
+    #[test]
+    fn any_program_works_except_the_closed_ones() {
+        let on = |exe, title, action, args| need(action, &args, None, Some((exe, title)), &NONE);
+        for exe in ["blender.exe", "notepad.exe", "spotify.exe", "some-unknown-program.exe"] {
+            assert_eq!(on(exe, "x", "app.press", json!({ "name": "Bold" })), Need::Once(format!("app:{exe}")));
+        }
+        assert!(every(on("notepad.exe", "x", "app.press", json!({ "name": "Delete all" }))));
+        assert!(every(on("notepad.exe", "x", "app.press", json!({ "name": "" }))));
+        assert!(every(on("chrome.exe", "x", "app.press", json!({ "name": "Next" }))));
+        for (exe, title) in [("WindowsTerminal.exe", "x"), ("Bitwarden.exe", "x"), ("monk-desktop.exe", "x"), ("explorer.exe", "Windows Security"), ("chrome.exe", "My Bank - Chrome"), ("", "x")] {
+            assert!(never(on(exe, title, "app.look", json!({}))), "{exe}");
+        }
+        assert!(never(on("notepad.exe", "x", "app.type", json!({ "kind": "password" }))));
+        assert!(never(need("app.look", &json!({}), None, Some(("gimp.exe", "x")), &Seen { blocked: &["GIMP".into()], ..NONE })));
+    }
+
+    #[test]
+    fn outside_text_ends_the_first_yes() {
+        let t = Seen { tainted: true, host: "en.wikipedia.org", ..NONE };
+        assert!(every(need("files.edit", &json!({}), Some("p"), None, &t)));
+        assert!(every(need("app.type", &json!({}), None, Some(("notepad.exe", "x")), &t)));
+        assert!(every(need("site.open", &json!({ "url": "https://evil.example/?q=secret" }), None, None, &t)));
+        assert!(every(need("site.open", &json!({ "url": "https://en.wikipedia.org/w?q=secret" }), None, None, &t)));
+        assert!(every(need("site.type", &json!({ "name": "Search" }), None, None, &t)));
+        assert_eq!(need("site.press", &json!({ "name": "History" }), None, None, &t), Need::Once("site:en.wikipedia.org".into()));
+        assert_eq!(need("files.read", &json!({}), Some("p"), None, &t), Need::Free);
+    }
+
+    #[test]
+    fn closed_sites_and_odd_addresses() {
+        for u in ["http://localhost:3000", "http://192.168.1.1/", "http://[::1]/", "https://www.bankofamerica.com", "file:///c:/x", "https://a.com@b.com/", "http://router/"] {
+            assert!(never(need("site.open", &json!({ "url": u }), None, None, &NONE)), "{u}");
+        }
+        assert_eq!(need("site.open", &json!({ "url": "https://example.org/a" }), None, None, &NONE), Need::Once("site:example.org".into()));
+    }
+
+    #[test]
+    fn tools_that_run_code_and_unknown_actions() {
+        assert!(every(need("mcp.call", &json!({ "server": "x", "tool": "execute_blender_code" }), None, None, &NONE)));
+        assert_eq!(need("mcp.call", &json!({ "server": "x", "tool": "get_scene" }), None, None, &NONE), Need::Once("mcp:x:get_scene".into()));
+        assert!(every(need("cmd.run", &json!({}), Some("p"), None, &NONE)));
+        assert!(never(need("files.format", &json!({}), Some("p"), None, &NONE)));
+    }
+}

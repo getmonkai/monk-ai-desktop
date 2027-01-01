@@ -1,0 +1,181 @@
+// Jobs, their steps, what the user allowed, and the files as they were. One file, sealed like the synced copy (store.rs).
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::folder::Before;
+use crate::crypto::Key;
+
+const SCHEMA: &str = "PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, goal TEXT NOT NULL, state TEXT NOT NULL, folders TEXT NOT NULL, memo TEXT NOT NULL DEFAULT '',
+    tainted INTEGER NOT NULL DEFAULT 0, changed INTEGER NOT NULL DEFAULT 0, max_steps INTEGER NOT NULL, answer TEXT NOT NULL DEFAULT '', plan TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, action TEXT NOT NULL, args TEXT NOT NULL,
+    label TEXT NOT NULL, state TEXT NOT NULL, why TEXT NOT NULL DEFAULT '', scope TEXT, result TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
+  CREATE INDEX IF NOT EXISTS steps_by_job ON steps (job, id);
+  CREATE TABLE IF NOT EXISTS kept (id INTEGER PRIMARY KEY AUTOINCREMENT, step INTEGER NOT NULL REFERENCES steps(id) ON DELETE CASCADE, path TEXT NOT NULL, before BLOB, after TEXT);
+  CREATE TABLE IF NOT EXISTS grants (scope TEXT PRIMARY KEY, at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS closed (name TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS plans (id TEXT PRIMARY KEY, body TEXT NOT NULL, next INTEGER, on_ INTEGER NOT NULL DEFAULT 1);";
+
+// waiting: on the list. asking: a step needs a yes. paused: the app closed in the middle. The last three are over.
+pub const OVER: [&str; 3] = ["done", "failed", "stopped"];
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: String,
+    pub goal: String,
+    pub state: String,
+    pub folders: Vec<PathBuf>,
+    // What the work loop needs to go on after a restart; its own format (src/agent/job.ts).
+    pub memo: String,
+    pub tainted: bool,
+    pub changed: bool,
+    pub max_steps: i64,
+    pub answer: String,
+    pub plan: Option<String>,
+    pub created: i64,
+    pub updated: i64,
+}
+
+// waiting: asked, not run. started: running, or cut off by a restart (unknown). refused: the user said no.
+#[derive(Serialize, Clone, Debug)]
+pub struct Step {
+    pub id: i64,
+    pub job: String,
+    pub action: String,
+    pub args: Value,
+    pub label: String,
+    pub state: String,
+    pub why: String,
+    pub scope: Option<String>,
+    pub result: String,
+    pub at: i64,
+    pub undo: bool,
+}
+
+pub struct Db(Connection);
+type R<T> = Result<T, String>;
+fn no(e: rusqlite::Error) -> String {
+    format!("The computer could not save that job: {e}")
+}
+
+fn job(r: &Row) -> rusqlite::Result<Job> {
+    Ok(Job { id: r.get(0)?, goal: r.get(1)?, state: r.get(2)?, folders: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), memo: r.get(4)?, tainted: r.get(5)?, changed: r.get(6)?, max_steps: r.get(7)?, answer: r.get(8)?, plan: r.get(9)?, created: r.get(10)?, updated: r.get(11)? })
+}
+const JOB: &str = "SELECT id, goal, state, folders, memo, tainted, changed, max_steps, answer, plan, created, updated FROM jobs";
+fn step(r: &Row) -> rusqlite::Result<Step> {
+    Ok(Step { id: r.get(0)?, job: r.get(1)?, action: r.get(2)?, args: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), label: r.get(4)?, state: r.get(5)?, why: r.get(6)?, scope: r.get(7)?, result: r.get(8)?, at: r.get(9)?, undo: r.get(10)? })
+}
+const STEP: &str = "SELECT id, job, action, args, label, state, why, scope, result, at, state = 'done' AND EXISTS (SELECT 1 FROM kept WHERE step = steps.id) FROM steps";
+
+impl Db {
+    pub fn open(path: &Path, key: &Key) -> R<Db> {
+        let c = crate::store::keyed(path, key).map_err(no)?;
+        c.execute_batch(SCHEMA).map_err(no)?;
+        let db = Db(c);
+        db.after_restart()?;
+        Ok(db)
+    }
+
+    // A step that had started may or may not have happened, so it is never run again by itself.
+    pub fn after_restart(&self) -> R<()> {
+        self.0
+            .execute_batch(
+                "UPDATE steps SET state = 'unknown', result = 'Monk AI closed while this step ran, so nobody knows whether it happened.' WHERE state = 'started';
+                 UPDATE jobs SET state = 'paused' WHERE state = 'working';",
+            )
+            .map_err(no)
+    }
+
+    pub fn add(&self, id: &str, goal: &str, folders: &[PathBuf], max_steps: i64, plan: Option<&str>, now: i64) -> R<Job> {
+        self.0
+            .execute("INSERT INTO jobs (id, goal, state, folders, max_steps, plan, created, updated) VALUES (?, ?, 'waiting', ?, ?, ?, ?, ?)", params![id, goal, serde_json::to_string(folders).unwrap_or_default(), max_steps, plan, now, now])
+            .map_err(no)?;
+        self.job(id)
+    }
+    pub fn job(&self, id: &str) -> R<Job> {
+        self.0.query_row(&format!("{JOB} WHERE id = ?"), [id], job).optional().map_err(no)?.ok_or_else(|| "That job is gone.".into())
+    }
+    pub fn jobs(&self) -> R<Vec<Job>> {
+        let mut q = self.0.prepare(&format!("{JOB} ORDER BY created DESC LIMIT 200")).map_err(no)?;
+        q.query_map([], job).and_then(|r| r.collect()).map_err(no)
+    }
+    pub fn steps(&self, id: &str) -> R<Vec<Step>> {
+        let mut q = self.0.prepare(&format!("{STEP} WHERE job = ? ORDER BY id")).map_err(no)?;
+        q.query_map([id], step).and_then(|r| r.collect()).map_err(no)
+    }
+    pub fn step(&self, id: i64) -> R<Step> {
+        self.0.query_row(&format!("{STEP} WHERE id = ?"), [id], step).optional().map_err(no)?.ok_or_else(|| "That step is gone.".into())
+    }
+
+    // A job that is over stays over. Returns false when nothing changed.
+    pub fn set_state(&self, id: &str, state: &str, now: i64) -> R<bool> {
+        self.0.execute("UPDATE jobs SET state = ?, updated = ? WHERE id = ? AND state NOT IN ('done', 'failed', 'stopped')", params![state, now, id]).map(|n| n > 0).map_err(no)
+    }
+    pub fn finish(&self, id: &str, state: &str, answer: &str, now: i64) -> R<bool> {
+        let done = self.set_state(id, state, now)?;
+        if done {
+            self.0.execute("UPDATE jobs SET answer = ? WHERE id = ?", params![answer, id]).map_err(no)?;
+            self.0.execute("UPDATE steps SET state = 'refused' WHERE job = ? AND state = 'waiting'", [id]).map_err(no)?;
+        }
+        Ok(done)
+    }
+    pub fn memo(&self, id: &str, memo: &str) -> R<()> {
+        self.0.execute("UPDATE jobs SET memo = ? WHERE id = ?", params![memo, id]).map(|_| ()).map_err(no)
+    }
+    // Only ever turned on.
+    pub fn mark(&self, id: &str, tainted: bool, changed: bool) -> R<()> {
+        self.0.execute("UPDATE jobs SET tainted = tainted OR ?, changed = changed OR ? WHERE id = ?", params![tainted, changed, id]).map(|_| ()).map_err(no)
+    }
+    pub fn forget(&self, id: &str) -> R<()> {
+        self.0.execute("DELETE FROM jobs WHERE id = ? AND state IN ('done', 'failed', 'stopped')", [id]).map(|_| ()).map_err(no)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_step(&self, job: &str, action: &str, args: &Value, label: &str, state: &str, why: &str, scope: Option<&str>, now: i64) -> R<i64> {
+        self.0.execute("INSERT INTO steps (job, action, args, label, state, why, scope, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params![job, action, args.to_string(), label, state, why, scope, now]).map_err(no)?;
+        Ok(self.0.last_insert_rowid())
+    }
+    // From one state to the next, once: two yeses (computer and phone) run a step one time.
+    pub fn move_step(&self, id: i64, from: &str, to: &str, result: &str) -> R<bool> {
+        self.0.execute("UPDATE steps SET state = ?, result = ? WHERE id = ? AND state = ?", params![to, result, id, from]).map(|n| n == 1).map_err(no)
+    }
+
+    pub fn keep(&self, step: i64, all: &[Before]) -> R<()> {
+        for b in all {
+            self.0.execute("INSERT INTO kept (step, path, before, after) VALUES (?, ?, ?, ?)", params![step, b.path.to_string_lossy(), b.before, b.after]).map_err(no)?;
+        }
+        Ok(())
+    }
+    pub fn kept(&self, step: i64) -> R<Vec<Before>> {
+        let mut q = self.0.prepare("SELECT path, before, after FROM kept WHERE step = ? ORDER BY id").map_err(no)?;
+        q.query_map([step], |r| Ok(Before { path: PathBuf::from(r.get::<_, String>(0)?), before: r.get(1)?, after: r.get(2)? })).and_then(|r| r.collect()).map_err(no)
+    }
+
+    pub fn granted(&self, scope: &str) -> R<bool> {
+        self.0.query_row("SELECT 1 FROM grants WHERE scope = ?", [scope], |_| Ok(())).optional().map(|x| x.is_some()).map_err(no)
+    }
+    pub fn grant(&self, scope: &str, now: i64) -> R<()> {
+        self.0.execute("INSERT OR IGNORE INTO grants (scope, at) VALUES (?, ?)", params![scope, now]).map(|_| ()).map_err(no)
+    }
+    pub fn take_back(&self, scope: &str) -> R<()> {
+        self.0.execute("DELETE FROM grants WHERE scope = ?", [scope]).map(|_| ()).map_err(no)
+    }
+    fn names(&self, sql: &str) -> R<Vec<String>> {
+        let mut q = self.0.prepare(sql).map_err(no)?;
+        q.query_map([], |r| r.get(0)).and_then(|r| r.collect()).map_err(no)
+    }
+    pub fn grants(&self) -> R<Vec<String>> {
+        self.names("SELECT scope FROM grants ORDER BY at")
+    }
+    pub fn closed(&self) -> R<Vec<String>> {
+        self.names("SELECT name FROM closed ORDER BY name")
+    }
+    pub fn close(&self, name: &str, on: bool) -> R<()> {
+        let sql = if on { "INSERT OR IGNORE INTO closed (name) VALUES (?)" } else { "DELETE FROM closed WHERE name = ?" };
+        self.0.execute(sql, [name.trim().to_lowercase()]).map(|_| ()).map_err(no)
+    }
+}
