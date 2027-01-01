@@ -105,9 +105,15 @@ fn nvidia(s: &str) -> Option<(f64, u64)> {
 #[derive(Default)]
 pub struct Watch(Mutex<Option<sysinfo::System>>);
 
+static CARDS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+
+// The engine says it put every layer on the graphics card also where there is none (seen on a Snapdragon laptop).
+fn really_on(said: Option<(u32, u32)>, cards: Option<&Vec<Value>>) -> Option<(u32, u32)> {
+    said.map(|(on, all)| if cards.is_some_and(|c| c.is_empty()) { (0, all) } else { (on, all) })
+}
+
 #[tauri::command(async)]
 pub fn hardware(shared: tauri::State<'_, Arc<Shared>>) -> Value {
-    static CARDS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     sys.refresh_cpu_all();
@@ -120,13 +126,14 @@ pub fn hardware(shared: tauri::State<'_, Arc<Shared>>) -> Value {
     })
 }
 
+// gpu false: leaves the graphics card out, which means starting another program.
 #[tauri::command]
-pub async fn hardware_now(shared: tauri::State<'_, Arc<Shared>>, watch: tauri::State<'_, Watch>) -> Result<Value, String> {
+pub async fn hardware_now(gpu: Option<bool>, shared: tauri::State<'_, Arc<Shared>>, watch: tauri::State<'_, Watch>) -> Result<Value, String> {
     let (pid, layers) = {
         let st = shared.state.lock().await;
         (st.server.as_ref().map(|s| s.pid()), st.server.as_ref().and_then(|s| s.on_gpu()))
     };
-    let gpu = tokio::task::spawn_blocking(gpu_now);
+    let card = tokio::task::spawn_blocking(move || if gpu == Some(false) { (None, None) } else { gpu_now() });
     let mut out = {
         let mut kept = watch.0.lock().map_err(|e| e.to_string())?;
         let sys = kept.get_or_insert_with(sysinfo::System::new);
@@ -137,9 +144,9 @@ pub async fn hardware_now(shared: tauri::State<'_, Arc<Shared>>, watch: tauri::S
             sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
             own = sys.process(pid).map(|p| p.memory());
         }
-        json!({ "cpu": sys.global_cpu_usage(), "memory": sys.used_memory(), "model": own, "layers": layers })
+        json!({ "cpu": sys.global_cpu_usage(), "memory": sys.used_memory(), "model": own, "layers": really_on(layers, CARDS.get()) })
     };
-    let (busy, used) = gpu.await.unwrap_or((None, None));
+    let (busy, used) = card.await.unwrap_or((None, None));
     out["gpu"] = json!(busy);
     out["vram"] = json!(used);
     Ok(out)
@@ -161,6 +168,13 @@ mod tests {
         assert_eq!((d.len(), &d[0]["name"], &d[0]["shared"], &d[1]["shared"]), (2, &json!("NVIDIA GeForce RTX 2070 SUPER"), &json!(false), &json!(true)));
         assert_eq!(d[0]["memory"], json!(8_589_934_592u64));
         assert!(devices("Available devices:\n  (none)\n").is_empty());
+    }
+
+    #[test]
+    fn no_layers_are_on_a_card_that_is_not_there() {
+        assert_eq!(really_on(Some((25, 25)), Some(&vec![])), Some((0, 25)));
+        assert_eq!(really_on(Some((20, 37)), Some(&vec![json!({})])), Some((20, 37)));
+        assert_eq!(really_on(Some((20, 37)), None), Some((20, 37)));
     }
 
     #[test]
