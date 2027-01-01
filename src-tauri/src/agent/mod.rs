@@ -292,6 +292,10 @@ impl Agent {
                 if p.exists() {
                     return Err("That is there already.".into());
                 }
+                // A small model made a folder called "ideas.md" for a note.
+                if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.len() < 6 && e.chars().all(|c| c.is_ascii_alphabetic())) {
+                    return Err("That is the name of a file. Write the file instead.".into());
+                }
                 std::fs::create_dir_all(&p).map_err(|e| e.to_string())?;
                 return read("Made the folder.".into());
             }
@@ -576,5 +580,10 @@ mod tests {
         assert!(s.state == "waiting" && !dir.join("new").exists());
         a.answer(s.id, true, "").unwrap();
         assert!(dir.join("new").is_dir());
+        assert_eq!(a.act(&j.id, "files.folder", &json!({ "path": "ideas.md" }), "").unwrap().state, "failed");
+        let found = |q: &str| a.act(&j.id, "files.search", &json!({ "path": ".", "query": q }), "").unwrap().result;
+        assert!(found("milk").starts_with("list.txt:"));
+        assert!(found("how much milk do I need").contains("some of its words") && found("how much milk do I need").contains("milk"));
+        assert!(found("zebra crossing").starts_with("Nothing found"));
     }
 }

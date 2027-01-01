@@ -152,25 +152,37 @@ pub fn search(dir: &Path, what: &str) -> Result<String, String> {
     if w.is_empty() {
         return Err("Say what to search for.".into());
     }
+    let all = hits(dir, &|l| l.contains(&w));
+    if !all.is_empty() {
+        return Ok(all.join("\n"));
+    }
+    // Small models search for a whole question. Then a line with any of its longer words counts.
+    let words: Vec<&str> = w.split(|c: char| !c.is_alphanumeric()).filter(|x| x.chars().count() > 3).collect();
+    let any = hits(dir, &|l| words.iter().any(|x| l.contains(x)));
+    Ok(if any.is_empty() { format!("Nothing found for \"{what}\". Read the files that could hold it.") } else { format!("Not the whole phrase, but some of its words:\n{}", any.join("\n")) })
+}
+
+// fits gets names and lines in lower case.
+fn hits(dir: &Path, fits: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     walk(dir, &mut |p, is_dir| {
         if is_dir {
             return true;
         }
         let name = shown(dir, p);
-        if name.to_lowercase().contains(&w) {
+        if fits(&name.to_lowercase()) {
             out.push(name.clone());
         }
         if p.metadata().is_ok_and(|m| m.len() <= READ_MAX) {
             if let Ok(t) = std::fs::read_to_string(p) {
-                for (i, l) in t.lines().enumerate().filter(|(_, l)| l.to_lowercase().contains(&w)).take(5) {
+                for (i, l) in t.lines().enumerate().filter(|(_, l)| fits(&l.to_lowercase())).take(5) {
                     out.push(format!("{name}:{}: {}", i + 1, l.trim().chars().take(200).collect::<String>()));
                 }
             }
         }
         out.len() < 60
     });
-    Ok(if out.is_empty() { format!("Nothing found for \"{what}\".") } else { out.join("\n") })
+    out
 }
 
 fn now(p: &Path) -> Result<Option<Vec<u8>>, String> {
