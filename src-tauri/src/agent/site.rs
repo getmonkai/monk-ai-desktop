@@ -243,9 +243,9 @@ impl Site {
         Site { app, closed: Default::default(), dir: data_dir.join("browser"), key: format!("__monk{:x}", rand::random::<u64>()), loading: Default::default(), refused: Default::default() }
     }
 
-    // A window the user closed does not count, also if something only hid it.
+    // A window the user closed does not count, also if something only hid it. On Linux it is never shown, see open().
     fn window(&self) -> Option<WebviewWindow> {
-        self.app.get_webview_window(LABEL).filter(|w| w.is_visible().unwrap_or(false))
+        self.app.get_webview_window(LABEL).filter(|w| cfg!(target_os = "linux") || w.is_visible().unwrap_or(false))
     }
 
     pub fn host(&self) -> String {
@@ -393,6 +393,11 @@ impl Site {
         #[cfg(target_os = "macos")]
         let b = b.profile_identifier(*b"monk-ai-browser1");
         let w = b.build().map_err(|e| format!("The Monk AI browser did not open: {e}"))?;
+        // Linux decides itself where a window goes, and Wayland does not even tell, so there it is never shown.
+        // shortcut: no signing in to sites on Linux, until there is a safe way to bring the window in.
+        if cfg!(target_os = "linux") {
+            return Ok(w);
+        }
         let closing = w.clone();
         // lib.rs only hides a window that is closed; this one goes away.
         w.on_window_event(move |e| {
@@ -409,7 +414,8 @@ impl Site {
         // Outside the screen, so nothing pops up while a job works. A click on it in the taskbar brings it in, to sign in.
         // Not with position() above: a place on no screen is ignored there, and the window came up in view (2027-01-01).
         let away = w.set_position(tauri::LogicalPosition::new(AWAY, AWAY)).is_ok() && w.outer_position().is_ok_and(|p| p.x < -10_000);
-        if !away {
+        // On a Mac it may show until this was tried there (owner, 2027-01-01; see MAY_SHOW in mac.rs).
+        if !away && !cfg!(target_os = "macos") {
             let _ = w.destroy();
             return Err("The Monk AI browser could not stay off the screen, so it was not opened.".into());
         }
@@ -517,6 +523,76 @@ impl Site {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A real page in the real window, on a display of its own: xvfb-run -a <test program> unseen_on_linux --ignored
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "linux")]
+    fn unseen_on_linux() {
+        use x11rb::{connection::Connection, protocol::xproto::{ConnectionExt, MapState}};
+        let mut context: tauri::Context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        let app = tauri::Builder::default().any_thread().build(context).unwrap();
+        let dir = std::env::temp_dir().join(format!("monk-site-{:x}", rand::random::<u64>()));
+        let site = Site::new(app.handle().clone(), dir.clone());
+        // Something on this computer that a page must not reach.
+        let own = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = own.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || own.incoming().for_each(|_| {
+            h.fetch_add(1, SeqCst);
+        }));
+        let over = Arc::new(AtomicBool::new(false));
+        let end = over.clone();
+        let looks = std::thread::spawn(move || {
+            let (x, screen) = x11rb::connect(None).unwrap();
+            let (root, mut seen, mut n) = (x.setup().roots[screen].root, 0, 0);
+            while !end.load(SeqCst) {
+                for w in x.query_tree(root).unwrap().reply().unwrap().children {
+                    let shown = x.get_window_attributes(w).unwrap().reply().is_ok_and(|a| a.map_state != MapState::UNMAPPED);
+                    // GTK keeps a helper of one pixel at -100, -100, where nobody can see it.
+                    if let Some(g) = x.get_geometry(w).unwrap().reply().ok().filter(|g| shown && g.x + g.width as i16 > 0 && g.y + g.height as i16 > 0) {
+                        seen += 1;
+                        println!("look {n}: {} {} {} {}", g.x, g.y, g.width, g.height);
+                    }
+                }
+                n += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            (seen, n)
+        });
+        let handle = app.handle().clone();
+        let job = std::thread::spawn(move || {
+            let go = |action: &str, args: Value| site.go(action, &args, &|| false).map(|d| d.text);
+            let first = go("site.open", json!({ "url": "https://example.com" }));
+            println!("{first:?}");
+            let mut press = json!({ "n": 1 });
+            let facts = site.facts("site.press", &mut press);
+            println!("{facts:?} {press}");
+            let w = site.window();
+            if let Some(w) = &w {
+                for host in ["127.0.0.1", "localhost", "[::1]", "localtest.me"] {
+                    let _ = w.eval(format!("fetch('http://{host}:{port}/',{{mode:'no-cors'}}).catch(()=>{{}});new Image().src='http://{host}:{port}/i'"));
+                }
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            let named = go("site.open", json!({ "url": format!("http://localtest.me:{port}/") }));
+            println!("{named:?}");
+            let next = go("site.open", json!({ "url": "https://news.ycombinator.com" }));
+            println!("{}", next.as_ref().map_or_else(|e| e.clone(), |t| t.chars().take(500).collect()));
+            handle.exit(0);
+            (first, press, next)
+        });
+        app.run_return(|_, _| {});
+        let (first, press, next) = job.join().unwrap();
+        over.store(true, SeqCst);
+        let (seen, n) = looks.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        println!("windows on the screen {seen} in {n} looks, reached this computer {} times", hits.load(SeqCst));
+        assert!(first.unwrap().contains("Example Domain") && press["kind"] == "link" && next.unwrap().contains("Hacker News"));
+        assert_eq!((seen, hits.load(SeqCst)), (0, 0));
+    }
 
     #[test]
     fn addresses() {
