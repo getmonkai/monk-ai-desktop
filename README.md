@@ -38,6 +38,10 @@ Facts are saved only from your own words. Open one to see the chat it came from,
 
 Pair the Monk AI phone app and both show the same chats, with replies appearing on both screens as they are written. The phone can use the bigger model on your computer. The iPhone app is coming soon.
 
+### Does jobs on your computer
+
+Ask in a chat to sort files, read a website or fill in a program, and the local model works through the steps. It asks before it uses a folder, a website or a program for the first time, and you can undo its file changes. Banks, password managers and terminals are closed to it. On Windows and Linux its programs run where you cannot see them. On a Mac a window may show. Bigger models do this better: 23 of our 25 test jobs with files worked with Qwen3 4B.
+
 ### Agents that ask first
 
 Agents can search the web, write notes and set reminders. The first time an agent wants to do a kind of thing, it asks. Deleting, sending and running commands ask every time.

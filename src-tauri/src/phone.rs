@@ -673,17 +673,32 @@ pub fn phone_state(p: P) -> Value {
 // What the paired phone asks this computer over the network, asked by the window here: sync and computer tasks.
 #[tauri::command(async)]
 pub fn local_ask(window: tauri::WebviewWindow, shared: S, p: P, op: String, body: Value) -> Res<Vec<Value>> {
+    use tauri::Manager;
     // The next start runs the upgrade again, which must not bring the old window's choices back.
+    let mut jobs = Ok(());
     if op == "sync.wipe" {
         let _ = window.eval(FORGET_OLD_WINDOW);
         crate::mirror::forget(&p)?;
+        jobs = forget_jobs(window.app_handle(), &shared.data_dir, true);
     }
     let news = op == "sync.push" && body["records"].as_array().is_some_and(|r| !r.is_empty());
     let out = ask_here(&shared.store, &shared.vault, &shared.data_dir, &op, body);
     if news {
         let _ = shared.live.send(json!({ "news": true }));
     }
-    out
+    // An error line tells the window that not everything is gone.
+    jobs.map_or_else(|e| Ok(vec![json!({ "error": e })]), |()| out)
+}
+
+// The jobs, and older files of them that did not open. all: see Agent::wipe.
+pub(crate) fn forget_jobs(app: &tauri::AppHandle, dir: &Path, all: bool) -> Res<()> {
+    use tauri::Manager;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with("agent-old-") {
+            gone(std::fs::remove_file(e.path()))?;
+        }
+    }
+    app.try_state::<std::sync::Arc<crate::agent::Agent>>().map_or(Ok(()), |a| a.wipe(all))
 }
 
 // ---------- voice ----------

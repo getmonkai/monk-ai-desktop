@@ -177,7 +177,12 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
                 let _work = work;
                 let out = tokio::task::spawn_blocking(move || {
                     // The phone's "Delete everything" takes the files of those chats too, never this computer's own keys.
-                    let files = if op == "sync.wipe" { crate::phone::forget_chat_files(&shared.data_dir) } else { Ok(()) };
+                    let files = if op == "sync.wipe" {
+                        let jobs = shared.app.get().map_or(Ok(()), |a| crate::phone::forget_jobs(a, &shared.data_dir, false));
+                        crate::phone::forget_chat_files(&shared.data_dir).and(jobs)
+                    } else {
+                        Ok(())
+                    };
                     let mut lines = sync_lines(&shared.store, &op, &body);
                     let mirrored = shared.app.get().map(|a| a.state::<crate::phone::Phone>()).map_or(Ok(()), |p| match op.as_str() {
                         "sync.wipe" => crate::mirror::forget(&p),

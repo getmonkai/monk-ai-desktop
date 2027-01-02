@@ -80,6 +80,9 @@ impl Db {
         let c = crate::store::keyed(path, key).map_err(no)?;
         c.execute_batch(SCHEMA).map_err(no)?;
         let db = Db(c);
+        if db.0.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(no)? == 0 {
+            db.fresh()?;
+        }
         db.after_restart()?;
         Ok(db)
     }
@@ -147,6 +150,19 @@ impl Db {
             all.push(s.into());
         }
         self.0.execute("UPDATE jobs SET sources = ?, changed = changed OR ? WHERE id = ?", params![serde_json::json!(all).to_string(), changed, id]).map(|_| ()).map_err(no)
+    }
+    // Jobs in chats and from a paired phone are on at first (owner, 2027-01-01). Turned off once, they stay off.
+    fn fresh(&self) -> R<()> {
+        self.0.execute_batch(&format!("INSERT OR IGNORE INTO grants (scope, at) VALUES ('{}', 0), ('{}', 0); PRAGMA user_version = 1;", super::CHATS, super::PHONE)).map_err(no)
+    }
+    // Delete everything. all: also what the user allowed and closed on this computer, back to how it was at first.
+    pub fn wipe(&self, all: bool) -> R<()> {
+        self.0.execute_batch("DELETE FROM jobs; DELETE FROM plans;").map_err(no)?;
+        if all {
+            self.0.execute_batch("DELETE FROM grants; DELETE FROM closed;").map_err(no)?;
+            self.fresh()?;
+        }
+        self.0.execute_batch("VACUUM").map_err(no)
     }
     pub fn forget(&self, id: &str) -> R<()> {
         self.0.execute("DELETE FROM jobs WHERE id = ? AND state IN ('done', 'failed', 'stopped')", [id]).map(|_| ()).map_err(no)

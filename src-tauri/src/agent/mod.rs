@@ -29,10 +29,10 @@ use gate::{Need, Seen};
 
 const MAX_STEPS: i64 = 60;
 const RESULT_MAX: usize = 12_000;
-// Switches, kept with what the user allowed. All are off until the user turns them on.
+// Switches, kept with what the user allowed. CHATS and PHONE are on at first (db.rs), the others off.
 pub const SCREEN: &str = "on:screen";
 pub const PHONE: &str = "on:phone";
-// A message in a chat can become a job. Off until the jobs pass their mark.
+// A message in a chat can become a job.
 pub const CHATS: &str = "on:chats";
 pub const PLANS: &str = "on:plans";
 
@@ -63,6 +63,10 @@ pub trait Hands: Send + Sync {
     }
     // Monk AI is closing: nothing it started stays behind.
     fn quit(&self) {}
+    // Delete everything on this computer: sign-ins on websites and the tool servers with their keys.
+    fn wipe(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub struct Agent {
@@ -129,6 +133,22 @@ impl Agent {
 
     pub fn quit(&self) {
         self.hands.quit();
+    }
+
+    // Delete everything. all: asked on this computer; the phone takes the jobs, never this computer's own sign-ins and keys.
+    pub fn wipe(&self, all: bool) -> Result<(), String> {
+        let live: Vec<String> = self.db().jobs()?.into_iter().filter(|j| !db::OVER.contains(&j.state.as_str())).map(|j| j.id).collect();
+        for id in live {
+            self.stop(&id)?;
+        }
+        ways::clear_pictures();
+        let hands = if all { self.hands.wipe() } else { Ok(()) };
+        let db = self.db();
+        db.wipe(all)?;
+        self.hands.closed(&db.closed()?);
+        drop(db);
+        (self.tell)("");
+        hands
     }
 
     pub fn begin(&self, id: &str) -> Result<Job, String> {
@@ -492,9 +512,28 @@ mod tests {
     }
 
     #[test]
+    fn delete_everything_takes_the_jobs() {
+        let s = set();
+        let add = || s.a.ask("add", &json!({ "goal": "read my rent", "folders": [], "chat": "c1" }), false).unwrap()["id"].clone();
+        let chats = || s.a.ask("allowed", &json!({}), false).unwrap()["chats"] == true;
+        s.a.ask("begin", &json!({ "job": add() }), false).unwrap();
+        s.a.ask("switch", &json!({ "name": "chats", "on": false }), false).unwrap();
+        s.a.ask("close", &json!({ "name": "shop.org", "on": true }), false).unwrap();
+        s.a.wipe(false).unwrap();
+        assert_eq!(s.a.ask("jobs", &json!({}), false).unwrap(), json!([]));
+        assert!(!chats(), "the phone does not change what this computer allows");
+        add();
+        s.a.wipe(true).unwrap();
+        assert_eq!(s.a.ask("jobs", &json!({}), false).unwrap(), json!([]));
+        assert!(chats() && s.a.ask("allowed", &json!({}), false).unwrap()["closed"] == json!([]));
+    }
+
+    #[test]
     fn the_phone_may_only_do_what_it_is_allowed() {
         let s = set();
-        assert!(s.a.ask("jobs", &json!({}), true).is_err(), "off until switched on");
+        assert!(s.a.ask("jobs", &json!({}), true).is_ok(), "on at first");
+        s.a.ask("switch", &json!({ "name": "phone", "on": false }), false).unwrap();
+        assert!(s.a.ask("jobs", &json!({}), true).is_err(), "off when switched off");
         s.a.ask("switch", &json!({ "name": "phone", "on": true }), false).unwrap();
         for op in ["switch", "act", "takeBack", "close", "begin", "plan", "allowed"] {
             assert!(s.a.ask(op, &json!({}), true).is_err(), "{op}");

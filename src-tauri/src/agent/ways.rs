@@ -65,4 +65,11 @@ impl Hands for Ways {
     fn quit(&self) {
         self.mcp.stop_all();
     }
+    fn wipe(&self) -> Result<(), String> {
+        let site = self.site.wipe();
+        for s in json!(self.mcp.list()).as_array().into_iter().flatten() {
+            self.mcp.remove(s["name"].as_str().unwrap_or(""))?;
+        }
+        site
+    }
 }

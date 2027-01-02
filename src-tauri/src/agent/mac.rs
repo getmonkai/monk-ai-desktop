@@ -1,6 +1,6 @@
 // Programs on a Mac, through the Accessibility interface. macOS has no second desktop, so a program is started hidden and in the
-// background and worked from there. That keeps most programs off the screen, not all: see MAY_SHOW. What the tests on a Mac
-// showed is in .github/mac-probe. Nothing here sends a key press or a click, and nothing touches the clipboard.
+// background and worked from there. That keeps most programs off the screen, not all: see MAY_SHOW.
+// Nothing here sends a key press or a click, and nothing touches the clipboard.
 use std::collections::HashSet;
 use std::ffi::{CString, c_char, c_void};
 use std::io::{BufRead, Write};

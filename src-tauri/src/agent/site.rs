@@ -248,6 +248,30 @@ impl Site {
         self.app.get_webview_window(LABEL).filter(|w| cfg!(target_os = "linux") || w.is_visible().unwrap_or(false))
     }
 
+    // Delete everything: cookies, sign-ins and history of the jobs' browser.
+    pub fn wipe(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if self.app.get_webview_window(LABEL).is_none() {
+            // The data is kept by identifier there, and only a window can clear it. This one is never shown.
+            let blank = Url::parse("about:blank").map_err(|e| e.to_string())?;
+            WebviewWindowBuilder::new(&self.app, LABEL, WebviewUrl::External(blank)).visible(false).profile_identifier(*b"monk-ai-browser1").build().map_err(|e| e.to_string())?;
+        }
+        if let Some(w) = self.app.get_webview_window(LABEL) {
+            let cleared = w.clear_all_browsing_data().map_err(|e| e.to_string());
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = w.destroy();
+            cleared?;
+        }
+        // The browser's own programs hold the files for a moment after the window is gone.
+        for _ in 0..50 {
+            match std::fs::remove_dir_all(&self.dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(100)),
+                _ => return Ok(()),
+            }
+        }
+        Err("The sign-ins of the Monk AI browser could not be deleted. Close Monk AI and try again.".into())
+    }
+
     pub fn host(&self) -> String {
         let url = self.window().and_then(|w| w.url().ok()).filter(|u| ["http", "https"].contains(&u.scheme()));
         url.and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_lowercase())).unwrap_or_default()
