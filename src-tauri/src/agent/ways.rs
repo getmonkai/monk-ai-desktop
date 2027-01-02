@@ -59,6 +59,7 @@ impl Hands for Ways {
     }
     fn done(&self) -> String {
         let left = apps::close();
+        self.site.rest();
         clear_pictures();
         if left.is_empty() { String::new() } else { format!("\n\nStill open in the background, maybe with changes that are not saved: {}. They close when Monk AI closes.", left.join(", ")) }
     }

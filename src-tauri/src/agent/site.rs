@@ -248,6 +248,17 @@ impl Site {
         self.app.get_webview_window(LABEL).filter(|w| cfg!(target_os = "linux") || w.is_visible().unwrap_or(false))
     }
 
+    // No job needs the page any more. It went on running out of sight: one animated page took more than a whole processor core
+    // and slowed the chat down (owner, 2027-01-01). Sign-ins are on disk and stay. A window the user brought in is theirs.
+    pub fn rest(&self) {
+        let Some(w) = self.app.get_webview_window(LABEL) else { return };
+        let away = w.outer_position().is_ok_and(|p| p.x < -10_000);
+        // On a Mac it may stand in view without the user having asked for it.
+        if away || cfg!(target_os = "linux") || (cfg!(target_os = "macos") && !w.is_focused().unwrap_or(false)) {
+            let _ = w.destroy();
+        }
+    }
+
     // Delete everything: cookies, sign-ins and history of the jobs' browser.
     pub fn wipe(&self) -> Result<(), String> {
         #[cfg(target_os = "macos")]

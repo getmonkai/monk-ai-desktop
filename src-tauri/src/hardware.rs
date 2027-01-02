@@ -57,6 +57,12 @@ pub fn gpus(binary: &Path) -> Vec<Value> {
 
 // The card's own numbers: how busy (0 to 100) and how much of its memory is used. None: the driver does not say.
 fn gpu_now() -> (Option<f64>, Option<u64>) {
+    // shortcut: a Mac or an NVIDIA card on Linux is asked through a small program every two seconds, use their libraries if that costs battery.
+    // Windows' own counters first: they start no program, and asking them does not wake a sleeping card.
+    #[cfg(windows)]
+    if let (Some(busy), used) = counters::look() {
+        return (Some(busy), used);
+    }
     if let Some((busy, used)) = output(
         Command::new("nvidia-smi").args(["--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits"]),
         Duration::from_secs(3),
@@ -64,17 +70,6 @@ fn gpu_now() -> (Option<f64>, Option<u64>) {
     .and_then(|s| nvidia(&s))
     {
         return (Some(busy), Some(used));
-    }
-    #[cfg(target_os = "windows")]
-    {
-        // Windows' own counters, for AMD, Intel and Qualcomm. Their names are translated, so another language shows nothing.
-        let ask = "$c=(Get-Counter '\\GPU Engine(*)\\Utilization Percentage','\\GPU Adapter Memory(*)\\Dedicated Usage').CounterSamples; \
-            $u=$c|?{$_.Path -like '*utilization*'}|group{($_.InstanceName -split 'engtype_')[1]}|%{($_.Group|measure CookedValue -Sum).Sum}|sort -Descending|select -First 1; \
-            $m=($c|?{$_.Path -like '*dedicated*'}|measure CookedValue -Maximum).Maximum; [string]::Format([cultureinfo]::InvariantCulture,'{0:0},{1:0}',$u,$m)";
-        if let Some(s) = output(Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", ask]), Duration::from_secs(8)) {
-            let mut n = s.trim().split(',').map(|x| x.parse::<f64>().ok());
-            return (n.next().flatten().map(|x| x.min(100.0)), n.next().flatten().map(|x| x as u64).filter(|x| *x > 0));
-        }
     }
     #[cfg(target_os = "macos")]
     if let Some(s) = output(Command::new("ioreg").args(["-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"]), Duration::from_secs(3)) {
@@ -101,9 +96,86 @@ fn nvidia(s: &str) -> Option<(f64, u64)> {
         .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
 }
 
-// Kept between looks: how busy a processor is can only be told from two of them.
+// Windows' counters for every make of card, by their English names in any language of Windows.
+#[cfg(windows)]
+mod counters {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::System::Performance::*;
+    use windows_sys::core::w;
+
+    // The query stays open: how busy an engine was is told from two looks.
+    static QUERY: Mutex<Option<(isize, isize, isize)>> = Mutex::new(None);
+
+    fn open() -> Option<(isize, isize, isize)> {
+        let (mut q, mut busy, mut used) = (0, 0, 0);
+        unsafe {
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 {
+                return None;
+            }
+            let ok = PdhAddEnglishCounterW(q, w!("\\GPU Engine(*)\\Utilization Percentage"), 0, &mut busy) == 0
+                && PdhAddEnglishCounterW(q, w!("\\GPU Adapter Memory(*)\\Dedicated Usage"), 0, &mut used) == 0;
+            if !ok {
+                PdhCloseQuery(q);
+                return None;
+            }
+        }
+        Some((q, busy, used))
+    }
+
+    fn values(counter: isize) -> Vec<(String, f64)> {
+        let (mut bytes, mut count) = (0u32, 0u32);
+        unsafe {
+            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, std::ptr::null_mut()) != PDH_MORE_DATA {
+                return vec![];
+            }
+            // The names stand behind the items in the same memory. u64, so that it is aligned for both.
+            let mut buf = vec![0u64; bytes as usize / 8 + 1];
+            let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, items) != 0 {
+                return vec![];
+            }
+            std::slice::from_raw_parts(items, count as usize)
+                .iter()
+                .filter(|i| i.FmtValue.CStatus <= PDH_CSTATUS_NEW_DATA)
+                .map(|i| {
+                    let len = (0..).take_while(|&n| *i.szName.add(n) != 0).count();
+                    (String::from_utf16_lossy(std::slice::from_raw_parts(i.szName, len)), i.FmtValue.Anonymous.doubleValue)
+                })
+                .collect()
+        }
+    }
+
+    // The busiest kind of engine, all programs together, and the most memory in use on one card.
+    pub fn look() -> (Option<f64>, Option<u64>) {
+        let Ok(mut kept) = QUERY.lock() else { return (None, None) };
+        if kept.is_none() {
+            *kept = open();
+        }
+        let Some((q, busy, used)) = *kept else { return (None, None) };
+        if unsafe { PdhCollectQueryData(q) } != 0 {
+            return (None, None);
+        }
+        let mut kinds: HashMap<String, f64> = HashMap::new();
+        for (name, v) in values(busy) {
+            *kinds.entry(name.split("engtype_").nth(1).unwrap_or("").into()).or_default() += v;
+        }
+        let most = |v: Vec<f64>| v.into_iter().max_by(f64::total_cmp);
+        (most(kinds.into_values().collect()).map(|x| x.min(100.0)), most(values(used).into_iter().map(|x| x.1).collect()).map(|x| x as u64).filter(|x| *x > 0))
+    }
+}
+
+const PAST: usize = 60;
+const EVERY: Duration = Duration::from_secs(2);
+
+// sys is kept between looks: how busy a processor is can only be told from two of them.
 #[derive(Default)]
-pub struct Watch(Mutex<Option<sysinfo::System>>);
+pub struct Watch {
+    sys: Mutex<Option<sysinfo::System>>,
+    last: Mutex<Option<(std::time::Instant, Value)>>,
+    past: Mutex<std::collections::VecDeque<Value>>,
+}
 
 static CARDS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
 
@@ -126,16 +198,18 @@ pub fn hardware(shared: tauri::State<'_, Arc<Shared>>) -> Value {
     })
 }
 
-// gpu false: leaves the graphics card out, which means starting another program.
-#[tauri::command]
-pub async fn hardware_now(gpu: Option<bool>, shared: tauri::State<'_, Arc<Shared>>, watch: tauri::State<'_, Watch>) -> Result<Value, String> {
+async fn look(shared: &Shared, watch: &Watch) -> Result<Value, String> {
+    // Two looks right after each other would say nothing about the time between them.
+    if let Some((_, v)) = watch.last.lock().map_err(|e| e.to_string())?.as_ref().filter(|(at, _)| at.elapsed() < Duration::from_millis(400)) {
+        return Ok(v.clone());
+    }
     let (pid, layers) = {
         let st = shared.state.lock().await;
         (st.server.as_ref().map(|s| s.pid()), st.server.as_ref().and_then(|s| s.on_gpu()))
     };
-    let card = tokio::task::spawn_blocking(move || if gpu == Some(false) { (None, None) } else { gpu_now() });
+    let card = tokio::task::spawn_blocking(gpu_now);
     let mut out = {
-        let mut kept = watch.0.lock().map_err(|e| e.to_string())?;
+        let mut kept = watch.sys.lock().map_err(|e| e.to_string())?;
         let sys = kept.get_or_insert_with(sysinfo::System::new);
         sys.refresh_memory();
         sys.refresh_cpu_usage();
@@ -149,7 +223,36 @@ pub async fn hardware_now(gpu: Option<bool>, shared: tauri::State<'_, Arc<Shared
     let (busy, used) = card.await.unwrap_or((None, None));
     out["gpu"] = json!(busy);
     out["vram"] = json!(used);
+    *watch.last.lock().map_err(|e| e.to_string())? = Some((std::time::Instant::now(), out.clone()));
     Ok(out)
+}
+
+// From the start of the app, so the graphs are full when the page opens (owner, 2027-01-01).
+pub async fn record(app: tauri::AppHandle) {
+    use tauri::Manager;
+    let (shared, watch) = (app.state::<Arc<Shared>>(), app.state::<Watch>());
+    // The first look has nothing to compare with.
+    let _ = look(&shared, &watch).await;
+    loop {
+        tokio::time::sleep(EVERY).await;
+        if let (Ok(v), Ok(mut past)) = (look(&shared, &watch).await, watch.past.lock()) {
+            past.push_back(v);
+            while past.len() > PAST {
+                past.pop_front();
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn hardware_now(shared: tauri::State<'_, Arc<Shared>>, watch: tauri::State<'_, Watch>) -> Result<Value, String> {
+    look(&shared, &watch).await
+}
+
+// The last two minutes, oldest first.
+#[tauri::command]
+pub fn hardware_past(watch: tauri::State<'_, Watch>) -> Vec<Value> {
+    watch.past.lock().map(|p| p.iter().cloned().collect()).unwrap_or_default()
 }
 
 // A model file's own numbers before it starts, for the context that fits.
@@ -161,6 +264,17 @@ pub fn model_facts(p: tauri::State<'_, crate::phone::Phone>, path: String) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_card_says_how_busy_it_is() {
+        counters::look();
+        std::thread::sleep(Duration::from_millis(500));
+        let (busy, used) = counters::look();
+        println!("{busy:?} {used:?}");
+        // A build machine has no card.
+        assert!(busy.is_none_or(|b| (0.0..=100.0).contains(&b)));
+    }
 
     #[test]
     fn cards_are_read_from_what_the_engine_lists() {
