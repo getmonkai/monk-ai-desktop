@@ -243,7 +243,9 @@ impl Agent {
             folder = Some(root.display().to_string());
         }
         if action == "folder.use" {
-            let p = folder::find(args["name"].as_str().unwrap_or(""))?;
+            let name = args["name"].as_str().unwrap_or("");
+            let whole = folder::spaced(&format!("{name}{}", args["rest"].as_str().unwrap_or("")));
+            let p = folder::find(whole.as_deref().unwrap_or(name))?;
             folder = Some(p.display().to_string());
             args["path"] = json!(p);
         }
@@ -646,6 +648,25 @@ mod tests {
         let q = a.answer(q.id, false, "The second").unwrap();
         assert_eq!((q.state.as_str(), q.result.as_str()), ("done", "The user answered: The second"));
         assert_eq!(a.db().job(&j.id).unwrap().state, "working");
+    }
+
+    #[test]
+    fn a_folder_with_spaces_is_found_in_a_sentence() {
+        let set = set();
+        let (a, dir) = (&set.a, set.dir.clone());
+        let real = dir.join("my real folder");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("trip one.md"), "x").unwrap();
+        let all = real.display().to_string();
+        let at = all.find("my real").unwrap() + 2;
+        for (name, rest) in [(all.as_str(), ""), (&all[..at], &format!("{}, please", &all[at..])), (all.as_str(), " and sort them"), (&all[..at], &format!("{}/trip one.md to a", &all[at..]))] {
+            let j = a.add("x", &[], None, None).unwrap();
+            a.begin(&j.id).unwrap();
+            let s = a.act(&j.id, "folder.use", &json!({ "name": name, "rest": rest }), "").unwrap();
+            assert_eq!((s.state.as_str(), s.args["path"].as_str()), ("waiting", Some(all.as_str())), "{name}|{rest}");
+            a.stop(&j.id).unwrap();
+        }
+        assert!(folder::spaced("//server/share x").is_none() && folder::spaced("downloads").is_none());
     }
 
     #[test]

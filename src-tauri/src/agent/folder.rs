@@ -46,6 +46,22 @@ fn system(p: &Path) -> bool {
     of.chain(own).chain(fixed).any(|d| d.canonicalize().is_ok_and(|d| p.starts_with(d)))
 }
 
+// A path with spaces in the middle of a sentence: only the disk knows where it ends, so the longest folder that is there
+// counts. A file in it means its folder.
+pub fn spaced(text: &str) -> Option<String> {
+    let text = text.trim();
+    // Looking at a network address would already sign in there.
+    if !Path::new(text).is_absolute() || text.replace('\\', "/").starts_with("//") {
+        return None;
+    }
+    let ends = text.match_indices(' ').map(|(i, _)| i).chain([text.len()]);
+    ends.collect::<Vec<_>>().into_iter().rev().take(60).find_map(|i| {
+        let p = Path::new(text[..i].trim_end_matches([' ', ',', ';', ':', '!', '?', '.', '"', '\'', '”', '’']));
+        let p = if p.is_file() { p.parent()? } else { p };
+        p.is_dir().then(|| p.display().to_string())
+    })
+}
+
 // Where a name from the model points, and the picked folder it is in. Links are followed first, so none can lead outside.
 // A folder a job asks for: one of the user's own by its name, or by its whole path. The user says yes to it once.
 pub fn find(name: &str) -> Result<PathBuf, String> {
