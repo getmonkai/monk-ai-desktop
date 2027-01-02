@@ -115,7 +115,7 @@ pub(crate) async fn answer(shared: &Arc<Shared>, body: &str) -> Option<(crypto::
                 }
             }
             let st = shared.state.lock().await;
-            let _ = tx.try_send(json!({ "model": st.model_name, "contextTokens": st.server.as_ref().map_or(crate::llama::CONTEXT_TOKENS, |s| s.context), "ready": st.server.is_some(), "name": computer_name(), "commands": crate::tasks::commands_allowed(&shared.data_dir) }));
+            let _ = tx.try_send(json!({ "model": st.model_name, "contextTokens": st.server.as_ref().map_or(crate::llama::CONTEXT_TOKENS, |s| s.context), "ready": st.server.is_some(), "name": computer_name(), "commands": crate::tasks::commands_allowed(&shared.data_dir), "away": crate::relay::away_on(&shared.data_dir) }));
         }
         // The reply the phone is writing, for this computer's window (src/computer/live.ts). Shown, never saved.
         Some("live.push") => {

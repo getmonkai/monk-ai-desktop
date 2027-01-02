@@ -1,4 +1,4 @@
-// Away from home (Phase 4+5, Track A): with "Reach me away from home" on, the computer holds one outbound WebSocket
+// Away from home (Phase 4+5, Track A): with "Away from home" on, the computer holds one outbound WebSocket
 // to the Monk relay (a Cloudflare Worker, ../relay). The phone's sealed requests arrive over it and go through the
 // same link::answer as on the home network, so the key check, replay check and every command guard stay the same.
 // The relay only ever sees sealed text. Frames (JSON text, see ../relay/src/index.js):

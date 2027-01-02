@@ -19,6 +19,7 @@ mod agent;
 mod tasks;
 mod web;
 mod attach;
+mod backup;
 mod voice;
 mod relay;
 mod updates;
@@ -702,7 +703,7 @@ fn set_commands(shared: tauri::State<'_, Arc<Shared>>, on: bool) -> Result<(), S
     flag(shared.data_dir.join(tasks::COMMANDS_FILE), on)
 }
 
-// "Reach me away from home" and "Keep this computer awake while away mode is on" (Phase 4+5, Track A).
+// "Away from home" and "Keep this computer awake while away mode is on" (Phase 4+5, Track A).
 #[tauri::command]
 async fn away_mode(shared: tauri::State<'_, Arc<Shared>>) -> Result<Value, String> {
     Ok(json!({ "on": relay::away_on(&shared.data_dir), "awake": relay::awake_on(&shared.data_dir), "state": *shared.relay_state.lock().await }))
@@ -740,7 +741,7 @@ fn tray(app: &tauri::App, shared: &Shared) -> tauri::Result<()> {
     use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let open = MenuItem::with_id(app, "open", "Open Monk AI", true, None::<&str>)?;
-    let away = CheckMenuItem::with_id(app, "away", "Reach me away from home", true, relay::away_on(&shared.data_dir), None::<&str>)?;
+    let away = CheckMenuItem::with_id(app, "away", "Away from home", true, relay::away_on(&shared.data_dir), None::<&str>)?;
     let stop = MenuItem::with_id(app, "stop", "Stop model", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Monk AI", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &away, &stop, &PredefinedMenuItem::separator(app)?, &quit])?;
@@ -753,7 +754,15 @@ fn tray(app: &tauri::App, shared: &Shared) -> tauri::Result<()> {
         "open" => show_window(app),
         "away" => {
             let s = app.state::<Arc<Shared>>().inner().clone();
-            let _ = away_to(app, &s, !relay::away_on(&s.data_dir));
+            let on = !relay::away_on(&s.data_dir);
+            if on && !s.data_dir.join(PLUS_FILE).exists() {
+                // The relay would refuse the phone. The check goes back, and the window says how to get Monk+.
+                let _ = app.state::<AwayItem>().0.set_checked(false);
+                show_window(app);
+                let _ = app.emit("need-plus", ());
+            } else {
+                let _ = away_to(app, &s, on);
+            }
         }
         "stop" => {
             updates::STOPPED.store(true, Ordering::SeqCst);
@@ -930,7 +939,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![agent::ops::agent_do, updates::update_check, updates::update_waiting, updates::update_install, phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_list, phone::pdf_read, phone::notify, phone::old_things, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::phone_state, phone::live_say, hardware::hardware, hardware::hardware_now, hardware::hardware_past, hardware::model_facts, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
+        .invoke_handler(tauri::generate_handler![agent::ops::agent_do, backup::backup_folder, backup::backup_pick, backup::backup_save, updates::update_check, updates::update_waiting, updates::update_install, phone::sql_open, phone::sql_exec, phone::sql_run, phone::sql_all, phone::sql_delete, phone::phone_boot, phone::fs_op, phone::fs_read, phone::fs_list, phone::pdf_read, phone::notify, phone::old_things, phone::fs_size, phone::pick_files, phone::save_file, phone::secret_get, phone::secret_set, phone::job_stop, phone::http, phone::fetch_file, phone::unpack, phone::llm_start, phone::llm_stop, phone::llm_chat, phone::local_ask, phone::phone_state, phone::live_say, hardware::hardware, hardware::hardware_now, hardware::hardware_past, hardware::model_facts, phone::monk_say, phone::hear, extra::synced_list, extra::synced_save, extra::synced_delete, extra::usage_list, extra::news_search, extra::web_key_tail, extra::voice_delete, agent_list, memory_list, memory_delete, chat_stop, web_get, web_set, web_clear, pdf_text, voice_state, voice_get, transcribe, speak,status, start_model, stop_model, model_path, download, models_refresh, hf_search, hf_remember, new_pairing, autostart, set_autostart, chat_list, chat_open, chat_rename, chat_delete, chat_send, wipe_synced, import_model, remove_import, vault_folder, set_vault, commands_on, set_commands, away_mode, set_away, set_awake])
         .build(tauri::generate_context!())
         .expect("error while building Monk AI")
         // Closing the window stops llama-server too, so it never keeps the memory and port after Monk AI quits.
